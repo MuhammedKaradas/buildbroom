@@ -194,6 +194,18 @@ Kökleri her seferinde yazmamak için `%USERPROFILE%\.config\buildbroom\config.j
 macOS'ta dosya `~/.config/buildbroom/config.json` (ya da `$XDG_CONFIG_HOME` altında), yollar `"~/code"`
 gibi yazılabilir. Dosya yerleşik `plutil` ile okunur (macOS 12 veya üstü).
 
+macOS'ta config'e `"watch"` altında kendi "sadece raporla" klasörlerini de yazabilirsin. Önbellek listesinde
+olmayan büyük şeyler için (bir VM paketi, IDE indeksleri, bir oyun kütüphanesi ...). Ölçülür ve gösterilir,
+asla silinmez:
+
+```json
+{ "watch": ["~/Parallels", "~/Library/Application Support/JetBrains"] }
+```
+
+Her çalıştırma ölçtüğü boyutları `~/.config/buildbroom/last-run.tsv`'ye kaydeder. Bir sonraki çalıştırma o zamandan
+beri en çok neyin büyüdüğünü listeler (10 MB ve üstü, ilk 5). `--json` her satıra `previousBytes`, ayrıca `lastRun`
+ekler. Bir çalıştırmanın temizledikleri 0 sayılır, böylece ne kadar hızlı geri geldiklerini görürsün.
+
 Komut satırı seçenekleri config'i ezer.
 
 ## Düzenli çalıştırma

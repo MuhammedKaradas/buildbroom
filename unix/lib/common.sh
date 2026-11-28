@@ -22,6 +22,10 @@ DEEP=0
 APPLY=0
 JSON=0
 CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/buildbroom/config.json"
+# Sizes measured by the last run, to show what grew since then (see save_history).
+HISTORY_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/buildbroom/last-run.tsv"
+GROWTH_MIN=10485760     # report growth of 10 MB or more
+CFG_WATCH=()            # extra report-only paths from the config file ("watch")
 SET_ROOTS=0
 SET_OLDER=0
 SET_EXCLUDE=0
@@ -545,7 +549,8 @@ print_report() {
 # print_json FREE_BEFORE FREE_AFTER: the whole report as one JSON object.
 print_json() {
     awk -F "$TAB" -v ver="$BB_VERSION" -v os="$OS_NAME" -v mode="$MODE" -v apply="$APPLY" \
-        -v free0="$1" -v free1="$2" -v reclaim="$(actionable_bytes)" '
+        -v free0="$1" -v free1="$2" -v reclaim="$(actionable_bytes)" \
+        -v last="$([ -z "$LAST_RUN" ] || os_iso_time "$LAST_RUN")" '
         # Escape by copying char by char: backslashes in a gsub replacement behave
         # differently in BSD awk, gawk and mawk.
         function js(v,    o, i, c) {
@@ -562,12 +567,13 @@ print_json() {
         }
         function opt(v) { return v == "" ? "null" : js(v) }
         function num(v) { return v ~ /^[0-9]+$/ ? v : "null" }
-        { row[NR] = sprintf("    {\"kind\": %s, \"name\": %s, \"path\": %s, \"bytes\": %s, \"status\": %s, \"newestWrite\": %s}",
-                            js($1), opt($4), opt($5), num($2), js($3), opt($6)) }
+        { row[NR] = sprintf("    {\"kind\": %s, \"name\": %s, \"path\": %s, \"bytes\": %s, \"previousBytes\": %s, \"status\": %s, \"newestWrite\": %s}",
+                            js($1), opt($4), opt($5), num($2), num($7), js($3), opt($6)) }
         END {
             print "{"
             printf "  \"version\": %s,\n  \"os\": %s,\n  \"mode\": %s,\n  \"apply\": %s,\n", js(ver), js(os), js(mode), (apply == 1 ? "true" : "false")
             printf "  \"freeBytes\": %s,\n  \"freeBytesAfter\": %s,\n  \"reclaimableBytes\": %s,\n", num(free0), num(free1), num(reclaim)
+            printf "  \"lastRun\": %s,\n", opt(last)
             printf "  \"items\": ["
             for (i = 1; i <= NR; i++) printf "%s\n%s", (i > 1 ? "," : ""), row[i]
             print (NR ? "\n  ]" : "]")
@@ -682,6 +688,64 @@ EOF
 $(os_config_list "$CONFIG" exclude)
 EOF
     fi
+    while IFS= read -r v; do [ -n "$v" ] && CFG_WATCH+=("$(expand_tilde "$v")"); done <<EOF
+$(os_config_list "$CONFIG" watch)
+EOF
+}
+
+# ---------------------------------------------------------------- growth since the last run
+# HISTORY_FILE: a "# buildbroom last run EPOCH" line, then KEY<TAB>BYTES per row, where
+# KEY is kind|name|path. Rows this run cleaned are stored as 0, so the next run shows how
+# much came back.
+LAST_RUN=''
+
+# Add the previous run's size to every row as field 7 (0 when the row is new).
+annotate_history() {
+    local tmp
+    [ -f "$HISTORY_FILE" ] || return 0
+    LAST_RUN=$(sed -n '1s/^# buildbroom last run //p' "$HISTORY_FILE")
+    case $LAST_RUN in ''|*[!0-9]*) LAST_RUN=''; return 0 ;; esac
+    tmp="$ROWS_FILE.history"
+    awk -F "$TAB" -v OFS="$TAB" -v hist="$HISTORY_FILE" '
+        FILENAME == hist { if (FNR > 1) prev[$1] = $2; next }
+        { k = $1 "|" $4 "|" $5; $7 = (k in prev) ? prev[k] : 0; print }' \
+        "$HISTORY_FILE" "$ROWS_FILE" > "$tmp" && mv -f "$tmp" "$ROWS_FILE"
+}
+
+# Write this run's sizes. Rows of a kind this run did not measure (an artifacts-only run
+# does not measure caches) are carried over from the previous file.
+save_history() {
+    local tmp old=/dev/null
+    mkdir -p "${HISTORY_FILE%/*}" 2>/dev/null || return 0
+    [ -f "$HISTORY_FILE" ] && old=$HISTORY_FILE
+    tmp="$HISTORY_FILE.tmp.$$"
+    {
+        printf '# buildbroom last run %s\n' "$(date +%s)"
+        awk -F "$TAB" -v OFS="$TAB" -v hist="$old" '
+            FILENAME == hist { if (FNR > 1) old[$1] = $2; next }
+            { k = $1 "|" $4 "|" $5; kinds[$1] = 1; seen[k] = 1
+              print k, ($3 ~ /^(cleaned|deleted|partly deleted)/) ? 0 : $2 }
+            END { for (k in old) { split(k, p, "|"); if (!(k in seen) && !(p[1] in kinds)) print k, old[k] } }' \
+            "$old" "$ROWS_FILE"
+    } > "$tmp" 2>/dev/null && mv -f "$tmp" "$HISTORY_FILE" || rm -f "$tmp"
+}
+
+print_growth() {
+    local lines
+    [ -n "$LAST_RUN" ] || return 0
+    lines=$(awk -F "$TAB" -v min="$GROWTH_MIN" -v OFS="$TAB" '
+        $7 != "" && $2 - $7 >= min {
+            print $2 - $7, $1, ($4 != "" && $5 != "") ? $4 "  (" $5 ")" : ($4 != "" ? $4 : $5) }' "$ROWS_FILE" |
+        sort -t "$TAB" -k1,1nr | head -n 5 | awk -F "$TAB" '
+        function size(b) {
+            if (b >= 1073741824) return sprintf("%.2f GB", b / 1073741824)
+            if (b >= 1048576) return sprintf("%.0f MB", b / 1048576)
+            return sprintf("%.0f KB", b / 1024)
+        }
+        { printf "  %10s  %-9s %s\n", "+" size($1), $2, $3 }')
+    [ -n "$lines" ] || return 0
+    info "Grew most since the last run ($(os_iso_time "$LAST_RUN")):"
+    printf '%s\n\n' "$lines"
 }
 
 # ---------------------------------------------------------------- scheduled runs
@@ -723,7 +787,7 @@ schedule() {
 
 # ---------------------------------------------------------------- main
 bb_main() {
-    local roots_note='' free0 free1 gained
+    local roots_note='' free0 free1 gained v
     parse_args "$@"
     # With --json, stdout carries only the JSON; every other line goes to stderr.
     if [ "$JSON" = 1 ]; then exec 4>&1 1>&2; fi
@@ -749,6 +813,7 @@ bb_main() {
 
     if [ "$MODE" = all ] || [ "$MODE" = caches ]; then
         os_register_caches
+        for v in ${CFG_WATCH[@]+"${CFG_WATCH[@]}"}; do add_watch '' "$v"; done
         invoke_caches
     fi
     if [ "$MODE" != caches ]; then
@@ -763,7 +828,9 @@ bb_main() {
 
     free1=''
     [ "$APPLY" != 1 ] || free1=$(free_bytes)
-    if [ "$JSON" = 1 ]; then print_json "$free0" "$free1" >&4; else print_report; fi
+    annotate_history
+    if [ "$JSON" = 1 ]; then print_json "$free0" "$free1" >&4; else print_report; print_growth; fi
+    save_history
     if [ "$APPLY" = 1 ]; then
         gained=$(( ${free1:-0} - ${free0:-0} )); [ "$gained" -ge 0 ] || gained=0
         printf '%sDone. Free: %s -> %s  (+%s)%s\n' "$C_OK" "$(fmt_size "${free0:-0}")" "$(fmt_size "${free1:-0}")" "$(fmt_size "$gained")" "$C_OFF"

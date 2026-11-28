@@ -14,6 +14,8 @@ bb_bash=${BB_BASH:-bash}
 F=${BB_FIXTURE_DIR:-$(mktemp -d /tmp/bb-fixture.XXXXXX)} || exit 2
 mkdir -p "$F" && F=$(cd -P -- "$F" && pwd -P) || exit 2
 trap 'rm -rf "$F"' EXIT
+# buildbroom saves sizes for the next run under the config dir: keep them in the fixture.
+export XDG_CONFIG_HOME="$F/xdg"
 
 failed=0
 check() {
@@ -231,6 +233,28 @@ check 'unschedule removes the agent'       gone "$agent"
 check 'launchctl bootout called'           grep -q '^bootout gui/.*/local.buildbroom$' "$calls"
 out=$(sbb --unschedule)
 check 'unschedule twice is fine'           grep -q 'No scheduled run found' <<<"$out"
+
+printf '\n== config watch paths are reported, and growth since the last run is shown\n'
+grow="$F/grow dir"; mkdir -p "$grow" "$F/whome"
+printf '{ "watch": ["%s"] }\n' "$grow" > "$F/watch.json"
+wbb() {
+    HOME="$F/whome" PATH="/usr/bin:/bin:/usr/sbin:/sbin" XDG_CONFIG_HOME="$F/wxdg" \
+        "$bb_bash" "$script" --mode caches --config "$F/watch.json" 2>&1
+}
+dd if=/dev/zero of="$grow/a.bin" bs=1048576 count=5 2>/dev/null
+out=$(wbb)
+check 'watch path reported'                grep -qF "report only  $grow" <<<"$out"
+check 'no growth on the first run'         not_in 'Grew most' "$out"
+check 'sizes saved for the next run'       grep -qF "watch||$grow" "$F/wxdg/buildbroom/last-run.tsv"
+dd if=/dev/zero of="$grow/b.bin" bs=1048576 count=20 2>/dev/null
+out=$(wbb)
+check 'growth shown on the next run'       grep -qE '\+20 MB +watch +'"$grow"'$' <<<"$out"
+HOME="$F/whome" PATH="/usr/bin:/bin:/usr/sbin:/sbin" XDG_CONFIG_HOME="$F/wxdg" \
+    "$bb_bash" "$script" --mode caches --config "$F/watch.json" --json >"$F/w.json" 2>/dev/null
+check 'JSON previousBytes is set'          grep -qE '"kind": "watch".*"previousBytes": 26214400,' "$F/w.json"
+check 'JSON lastRun is set'                grep -qE '^20[0-9-]{8}T' <<<"$(plutil -extract lastRun raw -o - "$F/w.json")"
+out=$(wbb)
+check 'no growth when nothing changed'     not_in 'Grew most' "$out"
 
 printf '\n== unknown options are rejected\n'
 # shellcheck disable=SC2329

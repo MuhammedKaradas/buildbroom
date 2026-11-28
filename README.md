@@ -192,6 +192,17 @@ So you don't have to type your roots every time, put them in
 On macOS the file is `~/.config/buildbroom/config.json` (or under `$XDG_CONFIG_HOME`), with paths like
 `"~/code"`. It is read with the built-in `plutil` (macOS 12 or later).
 
+On macOS the config can also list your own report-only folders under `"watch"`, for anything big that is not on
+the cache list (a VM bundle, IDE indexes, a game library ...). They are measured and shown, never deleted:
+
+```json
+{ "watch": ["~/Parallels", "~/Library/Application Support/JetBrains"] }
+```
+
+Each run saves the sizes it measured in `~/.config/buildbroom/last-run.tsv`. The next run lists what grew the most
+since then (10 MB or more, top 5), and `--json` adds `previousBytes` to every row and `lastRun`. Things a run
+cleaned count as 0, so you see how fast they come back.
+
 Command-line options override the config.
 
 ## Running it regularly
