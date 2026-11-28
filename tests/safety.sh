@@ -302,8 +302,10 @@ else
     check 'timer disabled'                 grep -q '^--user disable --now buildbroom.timer' "$calls"
     out=$(sbb --unschedule)
     check 'unschedule twice is fine'       grep -q 'No scheduled run found' <<<"$out"
-    : > "$calls"
-    out=$(PATH="/usr/bin:/bin" "$bb_bash" "$script" --config "$F/none.json" --schedule 2>&1); rc=$?
+    # A systemctl that finds no user session (WSL without systemd): the real one is never called.
+    nofake="$F/nosystemd"; mkdir -p "$nofake"
+    printf '#!/bin/sh\necho "Failed to connect to bus" >&2\nexit 1\n' > "$nofake/systemctl"; chmod +x "$nofake/systemctl"
+    out=$(PATH="$nofake:$PATH" "$bb_bash" "$script" --config "$F/none.json" --schedule 2>&1); rc=$?
     check 'no systemd: schedule refused'   [ "$rc" != 0 ]
     check 'no systemd: command line shown' grep -qE -- '--mode caches .*--apply' <<<"$out"
 fi
