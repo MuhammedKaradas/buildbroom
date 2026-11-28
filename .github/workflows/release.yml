@@ -1,20 +1,24 @@
 name: Release
 
-# On a v* tag: check the version, run the safety test, zip the Windows scripts + SHA256, create a draft release.
-# On PRs that change the release setup, the zip is only built and uploaded as an artifact.
+# On a v* tag: check the version, run the safety tests, build a Windows zip and a macOS zip (each with a SHA256
+# file) and create a draft release with all four files.
+# On PRs that change the release setup, or when started by hand, the zips are only built and uploaded as artifacts.
 on:
   push:
     tags: ['v*']
   pull_request:
     paths:
       - .github/workflows/release.yml
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  package:
+  windows:
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
 
@@ -47,21 +51,77 @@ jobs:
           "$hash  $name.zip" | Out-File "dist/$name.zip.sha256" -Encoding ascii
           "{0:N0} KB, SHA256 {1}" -f ((Get-Item "dist/$name.zip").Length / 1KB), $hash
 
-      - name: Artifact (PR)
-        if: github.event_name == 'pull_request'
-        uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7
         with:
-          name: ${{ steps.version.outputs.file }}
-          path: dist/${{ steps.version.outputs.file }}.zip
+          name: windows
+          path: |
+            dist/${{ steps.version.outputs.file }}.zip
+            dist/${{ steps.version.outputs.file }}.zip.sha256
           retention-days: 7
 
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Version
+        id: version
+        run: |
+          in_script=$(sed -n "s/^BB_VERSION='\(.*\)'$/\1/p" unix/lib/common.sh)
+          in_windows=$(sed -n "s/^\$Version = '\(.*\)'.*$/\1/p" windows/buildbroom.ps1 | tr -d '\r')
+          if [ -z "$in_script" ] || [ "$in_script" != "$in_windows" ]; then
+            echo "BB_VERSION='$in_script' in unix/lib/common.sh does not match \$Version = '$in_windows' in windows/buildbroom.ps1"
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            v=${GITHUB_REF_NAME#v}
+            [ "$v" = "$in_script" ] || { echo "Tag v$v does not match BB_VERSION='$in_script'"; exit 1; }
+          else
+            v="$in_script-pr"
+          fi
+          echo "file=buildbroom-$v-macos" >> "$GITHUB_OUTPUT"
+
+      - name: Safety test
+        run: /bin/bash tests/safety.sh
+
+      - name: Zip and SHA256
+        run: |
+          name='${{ steps.version.outputs.file }}'
+          stage="dist/$name"
+          mkdir -p "$stage/unix/lib"
+          cp README.md README.tr.md LICENSE config.example.json "$stage"
+          cp unix/buildbroom.sh "$stage/unix"
+          cp unix/lib/*.sh "$stage/unix/lib"
+          chmod +x "$stage/unix/buildbroom.sh"
+          # zip keeps the executable bit, so unix/buildbroom.sh runs right after unzipping.
+          (cd dist && zip -qr -X "$name.zip" "$name")
+          (cd dist && shasum -a 256 "$name.zip" > "$name.zip.sha256")
+          ls -l dist; cat "dist/$name.zip.sha256"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: |
+            dist/${{ steps.version.outputs.file }}.zip
+            dist/${{ steps.version.outputs.file }}.zip.sha256
+          retention-days: 7
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
       - name: Draft release
-        if: github.ref_type == 'tag'
-        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.windows.outputs.version }}
         run: |
-          $name = '${{ steps.version.outputs.file }}'
-          $prerelease = if ('${{ steps.version.outputs.version }}'.Contains('-')) { '--prerelease' } else { '' }
-          gh release create $env:GITHUB_REF_NAME "dist/$name.zip" "dist/$name.zip.sha256" `
-            --draft --generate-notes --title "buildbroom $env:GITHUB_REF_NAME" $prerelease
+          prerelease=''
+          case $VERSION in *-*) prerelease=--prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/*.zip dist/*.zip.sha256 --repo "$GITHUB_REPOSITORY" \
+            --draft --generate-notes --title "buildbroom $GITHUB_REF_NAME" $prerelease

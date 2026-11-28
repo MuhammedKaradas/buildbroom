@@ -81,7 +81,9 @@ We use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/), i
    git tag v0.1.0
    git push origin v0.1.0
    ```
-3. The `Release` workflow checks that the tag matches `$Version`, runs the safety test, zips the scripts with a
-   SHA256 file and creates a **draft** GitHub Release.
+3. The `Release` workflow checks that the tag matches `$Version` and `BB_VERSION`, runs both safety tests, builds
+   `buildbroom-<version>-windows.zip` and `buildbroom-<version>-macos.zip`, each with a SHA256 file, and creates a
+   **draft** GitHub Release with all four. To try the packaging without a tag, run the workflow by hand
+   (Actions → Release → Run workflow): it only uploads the zips as artifacts.
 4. Review the notes on the Release page and publish it. Tags containing `-` (`v0.2.0-beta.1`) are marked as
    pre-releases.
