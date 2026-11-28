@@ -1,7 +1,7 @@
 name: Release
 
-# On a v* tag: check the version, run the safety tests, build a Windows zip and a macOS zip (each with a SHA256
-# file) and create a draft release with all four files.
+# On a v* tag: check the version, run the safety tests, build a Windows zip and a macOS/Linux zip (each with a
+# SHA256 file) and create a draft release with all four files.
 # On PRs that change the release setup, or when started by hand, the zips are only built and uploaded as artifacts.
 on:
   push:
@@ -59,7 +59,16 @@ jobs:
             dist/${{ steps.version.outputs.file }}.zip.sha256
           retention-days: 7
 
-  macos:
+  # The unix zip is built on macOS (bash 3.2) after the Linux safety test passed too.
+  linux-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Safety test
+        run: bash tests/safety.sh
+
+  unix:
+    needs: linux-test
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -79,7 +88,7 @@ jobs:
           else
             v="$in_script-pr"
           fi
-          echo "file=buildbroom-$v-macos" >> "$GITHUB_OUTPUT"
+          echo "file=buildbroom-$v-unix" >> "$GITHUB_OUTPUT"
 
       - name: Safety test
         run: /bin/bash tests/safety.sh
@@ -100,7 +109,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: macos
+          name: unix
           path: |
             dist/${{ steps.version.outputs.file }}.zip
             dist/${{ steps.version.outputs.file }}.zip.sha256
@@ -108,7 +117,7 @@ jobs:
 
   release:
     if: github.ref_type == 'tag'
-    needs: [windows, macos]
+    needs: [windows, unix]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8

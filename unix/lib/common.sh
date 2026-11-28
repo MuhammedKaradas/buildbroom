@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # buildbroom shared logic for every unix platform (bash 3.2+, BSD and GNU tools).
 #
-# unix/buildbroom.sh sources this file first, then one OS file (lib/macos.sh, later
+# unix/buildbroom.sh sources this file first, then one OS file (lib/macos.sh or
 # lib/linux.sh). The OS file fills in the os_* hooks below and may redefine any other
 # function here when that platform needs different behavior. The safety rules (dry run,
 # marker files, git check-ignore, newest-write age check, never following symlinks)
@@ -41,9 +41,9 @@ FIND_PATH_TEST=-path            # -ipath on case-insensitive file systems
 path_key() { printf '%s' "$1"; }  # comparison key for paths (lowercase on macOS)
 os_never_scan() { :; }          # print one path per line: never scanned, even under a root
 os_register_caches() { :; }     # call add_cache / add_watch
-os_config_scalar() { return 1; }  # FILE KEY -> print value
-os_config_list() { return 1; }    # FILE KEY -> print one element per line
-os_config_valid() { return 1; }   # FILE -> 0 when the file can be read
+os_config_scalar() { json_config scalar "$@"; }  # FILE KEY -> print value
+os_config_list() { json_config list "$@"; }      # FILE KEY -> print one element per line
+os_config_valid() { json_config valid "$1"; }    # FILE -> 0 when the file can be read
 MTIME_CMD=()                    # command printing the mtime (epoch) of each argument, e.g. stat -f %m
 os_iso_time() { printf '%s' "$1"; }  # EPOCH -> ISO 8601 UTC
 os_schedule_install() { die "--schedule is not supported on $OS_NAME yet"; }  # ARGS... of the scheduled run
@@ -160,6 +160,127 @@ expand_tilde() {
         \~/*) printf '%s/%s\n' "$HOME" "${1#\~/}" ;;
         *) printf '%s\n' "$1" ;;
     esac
+}
+
+# ---------------------------------------------------------------- config file (JSON)
+# json_config valid|scalar|list FILE [KEY]: a strict JSON reader in plain awk, for systems
+# without a JSON tool (Linux has no plutil, and jq or python may be missing). It reads one
+# top-level key of the config object:
+#   valid   exit 0 when FILE is one valid JSON object
+#   scalar  print the string, number or true/false of KEY (exit 1 when missing or not one)
+#   list    print each string or number in the array KEY, one per line
+# LC_ALL=C: strings are handled as bytes, so UTF-8 passes through unchanged in every awk.
+json_config() {
+    LC_ALL=C awk -v mode="$1" -v key="${3:-}" '
+        function fail() { bad = 1; exit 1 }
+        function ws(   c) {
+            while (i <= n) {
+                c = substr(s, i, 1)
+                if (c == " " || c == "\t" || c == "\n" || c == "\r") i++; else break
+            }
+        }
+        function hex4(   v, k, d) {
+            v = 0
+            for (k = 0; k < 4; k++) {
+                d = index("0123456789abcdef", tolower(substr(s, i + k, 1)))
+                if (d == 0) fail()
+                v = v * 16 + d - 1
+            }
+            i += 4
+            return v
+        }
+        function utf8(c) {
+            if (c < 128) return sprintf("%c", c)
+            if (c < 2048) return sprintf("%c%c", 192 + int(c / 64), 128 + c % 64)
+            if (c < 65536) return sprintf("%c%c%c", 224 + int(c / 4096), 128 + int(c / 64) % 64, 128 + c % 64)
+            return sprintf("%c%c%c%c", 240 + int(c / 262144), 128 + int(c / 4096) % 64, 128 + int(c / 64) % 64, 128 + c % 64)
+        }
+        # A string starting at s[i] (a quote). Leaves i after the closing quote.
+        function str(   v, c, e, u, lo) {
+            v = ""; i++
+            while (1) {
+                if (i > n) fail()
+                c = substr(s, i, 1)
+                if (c == "\"") { i++; return v }
+                if (c < " ") fail()
+                if (c != "\\") { v = v c; i++; continue }
+                e = substr(s, i + 1, 1); i += 2
+                if (e == "\"" || e == "\\" || e == "/") v = v e
+                else if (e == "b") v = v "\b"
+                else if (e == "f") v = v "\f"
+                else if (e == "n") v = v "\n"
+                else if (e == "r") v = v "\r"
+                else if (e == "t") v = v "\t"
+                else if (e == "u") {
+                    u = hex4()
+                    if (u == 0) fail()
+                    if (u >= 55296 && u < 56320) {
+                        if (substr(s, i, 2) != "\\u") fail()
+                        i += 2; lo = hex4()
+                        if (lo < 56320 || lo >= 57344) fail()
+                        u = 65536 + (u - 55296) * 1024 + (lo - 56320)
+                    } else if (u >= 56320 && u < 57344) fail()
+                    v = v utf8(u)
+                } else fail()
+            }
+        }
+        # Any value at s[i]. Returns its type: s(tring), n(umber), b(oolean), z (null),
+        # a(rray), o(bject). Sets V for scalars and L (one element per line) for arrays.
+        function val(   c, t, items) {
+            ws(); c = substr(s, i, 1)
+            if (c == "\"") { V = str(); return "s" }
+            if (c == "{") { obj(0); return "o" }
+            if (c == "[") {
+                i++; ws(); items = ""
+                if (substr(s, i, 1) == "]") { i++; L = ""; return "a" }
+                while (1) {
+                    t = val()
+                    if (t == "s" || t == "n") items = items V "\n"
+                    ws(); c = substr(s, i, 1); i++
+                    if (c == "]") { L = items; return "a" }
+                    if (c != ",") fail()
+                }
+            }
+            if (substr(s, i, 4) == "true") { i += 4; V = "true"; return "b" }
+            if (substr(s, i, 5) == "false") { i += 5; V = "false"; return "b" }
+            if (substr(s, i, 4) == "null") { i += 4; return "z" }
+            if (match(substr(s, i), /^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][-+]?[0-9]+)?/)) {
+                V = substr(s, i, RLENGTH); i += RLENGTH; return "n"
+            }
+            fail()
+        }
+        # An object at s[i]. At the top level, remembers the value of KEY (the last one wins).
+        function obj(top,   c, k, t) {
+            i++; ws()
+            if (substr(s, i, 1) == "}") { i++; return }
+            while (1) {
+                ws(); if (substr(s, i, 1) != "\"") fail()
+                k = str(); ws()
+                if (substr(s, i, 1) != ":") fail()
+                i++
+                t = val()
+                if (top && k == key) {
+                    found = 0
+                    if (mode == "scalar" && (t == "s" || t == "n" || t == "b")) { out = V; found = 1 }
+                    if (mode == "list" && t == "a") { out = L; found = 1 }
+                }
+                ws(); c = substr(s, i, 1); i++
+                if (c == "}") return
+                if (c != ",") fail()
+            }
+        }
+        { s = s $0 "\n" }
+        END {
+            if (bad) exit 1
+            n = length(s); i = 1
+            ws(); if (substr(s, i, 1) != "{") fail()
+            obj(1); ws()
+            if (i <= n) fail()
+            if (mode == "valid") exit 0
+            if (!found) exit 1
+            printf "%s", out
+            if (mode == "scalar") printf "\n"
+        }' "$2" 2>/dev/null
 }
 
 # ---------------------------------------------------------------- report rows

@@ -12,7 +12,7 @@ yeniden araştırırsın.
 
 buildbroom bu bilgiyi tek bir scriptte tutar ve **sen istemedikçe hiçbir şeyi silmez**.
 
-> Durum: **Windows (PowerShell 5.1+)** ve **macOS (bash 3.2+)** bugün çalışıyor. Linux planlandı. Bkz. [ROADMAP](docs/ROADMAP.md).
+> Durum: **Windows (PowerShell 5.1+)**, **macOS (bash 3.2+)** ve **Linux (bash, WSL dahil)** bugün çalışıyor. Bkz. [ROADMAP](docs/ROADMAP.md).
 
 ## Hızlı başlangıç (Windows)
 
@@ -29,7 +29,7 @@ cd buildbroom
 `buildbroom.cmd` sadece `windows\buildbroom.ps1`'i `-ExecutionPolicy Bypass` ile çalıştırır. Böylece
 execution policy ayarını değiştirmen gerekmez. İstersen `.ps1`'i doğrudan da çağırabilirsin.
 
-## Hızlı başlangıç (macOS)
+## Hızlı başlangıç (macOS ve Linux)
 
 ```bash
 git clone https://github.com/MuhammedKaradas/buildbroom.git
@@ -41,8 +41,9 @@ unix/buildbroom.sh --mode artifacts --roots ~/code --older-than-days 14 --apply
 unix/buildbroom.sh --mode caches --apply
 ```
 
-macOS ile gelen bash 3.2 ile çalışır, başka bir şey gerektirmez. `buildbroom` diye çağırmak için
-`PATH`'teki bir yere link ver: `ln -s "$PWD/unix/buildbroom.sh" /usr/local/bin/buildbroom`.
+macOS ile gelen bash 3.2 ile çalışır, başka bir şey gerektirmez. Linux'ta (WSL dahil) bash ve olağan GNU
+araçları (`find`, `du`, `stat`, `awk`) yeterli. İkisinde de aynı script çalışır. `buildbroom` diye çağırmak için
+`PATH`'teki bir yere link ver: `ln -s "$PWD/unix/buildbroom.sh" ~/.local/bin/buildbroom`.
 
 ## Neleri temizler
 
@@ -86,6 +87,20 @@ emülatörleri, İndirilenler. Alanın nereye gittiğini görebilmen için rapor
 Android SDK, Android emülatörleri. Docker'ın disk imajı ve `~/Downloads` ölçülmez, çünkü onları okumak macOS'un
 klasör erişim izni sormasına yol açar.
 
+#### Linux'ta
+
+| Hedef | Nasıl |
+|---|---|
+| npm, Yarn, pnpm, Go build cache | yukarıdakiyle aynı komutlar (`~/.npm`, `~/.cache/yarn`, `~/.local/share/pnpm/store`, `go env GOCACHE`) |
+| Gradle, NuGet, Homebrew, Docker build cache | macOS'takiyle aynı (Gradle, bir daemon ya da JetBrains IDE çalışırken atlanır) |
+| pip önbelleği | `~/.cache/pip`; `pip` çalışırken atlanır |
+| JetBrains / Android Studio önbellekleri | sadece `~/.cache/JetBrains` ve `~/.cache/Google` içinde 90 gündür kullanılmayan sürüm klasörleri (IDE güncellemesinden kalanlar) |
+| Senin `/tmp` öğelerin | sadece sana ait ve 7 gündür içine hiçbir şey yazılmamış dosya ve klasörler. Symlink'ler, içinde socket ya da pipe olan klasörler (tmux, ssh-agent, editörler), `tmux-*` / `ssh-*` ve Kerberos biletleri asla silinmez |
+
+`XDG_CACHE_HOME` ve `XDG_DATA_HOME` dikkate alınır. `--deep` ile: macOS'takiyle aynı.
+
+**Sadece raporlanır:** Playwright tarayıcıları (`~/.cache/ms-playwright`), Android SDK, Android emülatörleri, Çöp Kutusu.
+
 ### `artifacts` (proje bazında, `-Roots` altında)
 
 | Klasör | Sadece üst klasörde şu varsa |
@@ -99,7 +114,7 @@ klasör erişim izni sormasına yol açar.
 | `.dart_tool` | `pubspec.yaml` |
 | `__pycache__`, `.pytest_cache`, `.mypy_cache` | Python dosyaları |
 
-### Eski git worktree'leri (sadece rapor, şimdilik macOS)
+### Eski git worktree'leri (sadece rapor, şimdilik macOS ve Linux)
 
 `--mode artifacts`, `all` (kök verildiyse) veya `worktrees` ile buildbroom, köklerin altındaki terk edilmiş
 görünen bağlı git worktree'lerini de listeler:
@@ -126,7 +141,7 @@ Kullanımdaki worktree'ler listelenmez.
    symlink'leri içine girmeden kaldırır. Yani `node_modules` içindeki bir pnpm veya monorepo
    workspace linki, gösterdiği gerçek kaynak kodu da beraberinde götürmez. (Bazı eski PowerShell
    sürümlerinde `Remove-Item -Recurse` linkleri takip edebiliyordu. buildbroom ona güvenmez.)
-   Tarama ve boyut ölçümü de reparse point'leri atlar. macOS'ta `rm -rf` bir symlink'i link olarak siler ve
+   Tarama ve boyut ölçümü de reparse point'leri atlar. macOS ve Linux'ta `rm -rf` bir symlink'i link olarak siler ve
    içine girmez. Tarama ve ölçüm de linkleri asla takip etmeyen `find -P` / `du -P` ile yapılır.
 6. **Araç ve sistem klasörleri asla taranmaz:** `AppData`, `Program Files`, `ProgramData`,
    `Windows`, ayrıca `~\.vscode`, `~\.cursor`, `~\.nuget`, `~\.gradle`, `~\.cargo` gibi araç
@@ -134,6 +149,8 @@ Kullanımdaki worktree'ler listelenmez.
    eklentileri, nvm). Bir `node_modules`'un içindeki paketler de asla proje sanılmaz.
    macOS'ta: `/System`, `/Library`, `/Applications`, `/usr`, `/opt` (Homebrew), `~/Library` ve `~/.nvm`,
    `~/.cargo`, `~/.gradle` gibi araç klasörleri, ayrıca `PATH`'teki Flutter SDK. Yollar, APFS'teki gibi büyük/küçük harf ayırmadan karşılaştırılır.
+   Linux'ta: `/usr`, `/opt`, `/var`, `/snap`, `/etc`, `/proc` ve diğer sistem klasörleri, `~/.local`, `~/.cache`,
+   `~/.config`, `~/snap`, `~/.vscode-server` ve aynı araç klasörleri.
 7. **Sürpriz tarama yok.** Varsayılan `all` modu, kalıntıları sadece senin verdiğin ya da config'e
    yazdığın köklerde arar. Kök verilmeden `-Mode artifacts` çalıştırılırsa bulunduğun klasörü tarar.
 8. **Meşgul veya eksik araçlar.** Açık bir IDE'yi bozabilecek önbellek temizlikleri, o IDE açıkken
@@ -143,12 +160,12 @@ Kullanımdaki worktree'ler listelenmez.
 
 ## Seçenekler
 
-| Windows | macOS | Varsayılan | Anlamı |
+| Windows | macOS / Linux | Varsayılan | Anlamı |
 |---|---|---|---|
-| `-Mode` | `--mode` | `all` | `all`, `caches` veya `artifacts`. macOS'ta ayrıca `worktrees` (sadece rapor) |
+| `-Mode` | `--mode` | `all` | `all`, `caches` veya `artifacts`. macOS ve Linux'ta ayrıca `worktrees` (sadece rapor) |
 | `-Roots` | `--roots` | config, yoksa yok | kalıntı aranacak bir veya daha fazla klasör (virgülle ayrılmış ya da tekrarlanmış) |
 | `-OlderThanDays` | `--older-than-days` | `7` | bundan daha yakın zamanda kullanılmış kalıntıları koru |
-| `-TempDays` | | `3` | bundan yeni Temp öğelerini koru (macOS temp klasörünü kendisi temizler) |
+| `-TempDays` | | `3` | bundan yeni Temp öğelerini koru (macOS temp klasörünü kendisi temizler; Linux `/tmp` öğelerini 7 gün korur) |
 | `-MaxDepth` | `--max-depth` | `8` | her kökün altında ne kadar derine inileceği |
 | | `--stale-days` | `30` | son commit'i bundan eski worktree'leri raporla (config'te `staleDays`) |
 | `-Exclude` | `--exclude` | | atlanacak yollar (joker karakterli), ör. `*\keep-me\*` / `*/keep-me/*` |
@@ -159,7 +176,7 @@ Kullanımdaki worktree'ler listelenmez.
 | | `--schedule` / `--unschedule` | | haftalık çalıştırmayı kur veya kaldır (bkz. [Düzenli çalıştırma](#düzenli-çalıştırma)) |
 | `-Config` | `--config` | aşağıya bak | okunacak config dosyası |
 
-## JSON çıktısı (macOS)
+## JSON çıktısı (macOS ve Linux)
 
 `--json`, raporun tamamını stdout'a tek bir JSON nesnesi olarak basar. Script'ler, CI ya da zamanlanmış
 çalıştırmalar için. İlerleme satırları stderr'e gider, yani `unix/buildbroom.sh --json --roots ~/code > report.json`
@@ -191,10 +208,11 @@ Kökleri her seferinde yazmamak için `%USERPROFILE%\.config\buildbroom\config.j
 }
 ```
 
-macOS'ta dosya `~/.config/buildbroom/config.json` (ya da `$XDG_CONFIG_HOME` altında), yollar `"~/code"`
-gibi yazılabilir. Dosya yerleşik `plutil` ile okunur (macOS 12 veya üstü).
+macOS ve Linux'ta dosya `~/.config/buildbroom/config.json` (ya da `$XDG_CONFIG_HOME` altında), yollar `"~/code"`
+gibi yazılabilir. macOS dosyayı yerleşik `plutil` ile okur (macOS 12 veya üstü). Linux'ta script'in içindeki
+küçük bir JSON okuyucu kullanılır, `jq` ya da Python gerekmez.
 
-macOS'ta config'e `"watch"` altında kendi "sadece raporla" klasörlerini de yazabilirsin. Önbellek listesinde
+macOS ve Linux'ta config'e `"watch"` altında kendi "sadece raporla" klasörlerini de yazabilirsin. Önbellek listesinde
 olmayan büyük şeyler için (bir VM paketi, IDE indeksleri, bir oyun kütüphanesi ...). Ölçülür ve gösterilir,
 asla silinmez:
 
@@ -230,6 +248,12 @@ unix/buildbroom.sh --unschedule                                # kaldır
 - Agent script'in yolunu saklar: repoyu taşırsan `--schedule`'ı yeniden çalıştır. macOS'un koruduğu klasörlerin
   (Masaüstü, Belgeler, İndirilenler, iCloud Drive) arka planda taranması için `/bin/bash`'e Tam Disk Erişimi
   gerekir. buildbroom bunlar için uyarır.
+
+Linux'ta aynı `--schedule` / `--unschedule` bir systemd kullanıcı zamanlayıcısı kurar
+(`~/.config/systemd/user/buildbroom.timer` ve `.service`). Her pazartesi 10:00'da çalışır, kaçırılırsa bir sonraki
+açılışta çalışır. Çıktı journal'a gider: `journalctl --user -u buildbroom`. Kullanıcı zamanlayıcıları sadece
+oturumun açıkken çalışır, `loginctl enable-linger` ile bu değiştirilebilir. systemd kullanıcı oturumu yoksa (systemd'siz
+WSL, bazı container'lar) `--schedule`, cron'a ya da Windows Görev Zamanlayıcı'ya yazılacak komut satırını gösterir.
 
 ## Katkı
 

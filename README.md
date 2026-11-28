@@ -11,7 +11,7 @@ drive fills up again every few weeks. Each time you end up looking up which fold
 
 buildbroom keeps that knowledge in one script, and **does nothing destructive unless you ask it to**.
 
-> Status: **Windows (PowerShell 5.1+)** and **macOS (bash 3.2+)** work today. Linux is planned. See [ROADMAP](docs/ROADMAP.md).
+> Status: **Windows (PowerShell 5.1+)**, **macOS (bash 3.2+)** and **Linux (bash, WSL too)** work today. See [ROADMAP](docs/ROADMAP.md).
 
 ## Quick start (Windows)
 
@@ -28,7 +28,7 @@ cd buildbroom
 `buildbroom.cmd` just runs `windows\buildbroom.ps1` with `-ExecutionPolicy Bypass`, so you don't have to
 change your execution policy. You can also call the `.ps1` directly.
 
-## Quick start (macOS)
+## Quick start (macOS and Linux)
 
 ```bash
 git clone https://github.com/MuhammedKaradas/buildbroom.git
@@ -40,8 +40,9 @@ unix/buildbroom.sh --mode artifacts --roots ~/code --older-than-days 14 --apply
 unix/buildbroom.sh --mode caches --apply
 ```
 
-It runs on the bash 3.2 that ships with macOS and needs nothing else. To call it as `buildbroom`, link it
-somewhere on your `PATH`: `ln -s "$PWD/unix/buildbroom.sh" /usr/local/bin/buildbroom`.
+It runs on the bash 3.2 that ships with macOS and needs nothing else. On Linux (WSL too) it needs bash and
+the usual GNU tools (`find`, `du`, `stat`, `awk`). The same script runs on both. To call it as `buildbroom`, link
+it somewhere on your `PATH`: `ln -s "$PWD/unix/buildbroom.sh" ~/.local/bin/buildbroom`.
 
 ## What it cleans
 
@@ -85,6 +86,20 @@ With `--deep`: Go module cache (`go clean -modcache`), Gradle wrapper distributi
 Android SDK, Android emulators. Docker's disk image and `~/Downloads` are not measured, because reading them
 makes macOS ask for folder access.
 
+#### On Linux
+
+| Target | How |
+|---|---|
+| npm, Yarn, pnpm, Go build cache | same commands as above (`~/.npm`, `~/.cache/yarn`, `~/.local/share/pnpm/store`, `go env GOCACHE`) |
+| Gradle, NuGet, Homebrew, Docker build cache | same as macOS (Gradle is skipped while a daemon or a JetBrains IDE runs) |
+| pip cache | `~/.cache/pip`; skipped while `pip` runs |
+| JetBrains / Android Studio caches | only per-version folders in `~/.cache/JetBrains` and `~/.cache/Google` unused for 90 days (left behind by an IDE upgrade) |
+| Your `/tmp` entries | only files and folders you own with nothing written for 7 days; never symlinks, folders holding a socket or pipe (tmux, ssh-agent, editors), or `tmux-*` / `ssh-*` / Kerberos tickets |
+
+`XDG_CACHE_HOME` and `XDG_DATA_HOME` are respected. With `--deep`: the same as macOS.
+
+**Report only:** Playwright browsers (`~/.cache/ms-playwright`), Android SDK, Android emulators, Trash.
+
 ### `artifacts` (per project, under `-Roots`)
 
 | Folder | Only when the parent has |
@@ -98,7 +113,7 @@ makes macOS ask for folder access.
 | `.dart_tool` | `pubspec.yaml` |
 | `__pycache__`, `.pytest_cache`, `.mypy_cache` | Python files |
 
-### Stale git worktrees (report only, macOS for now)
+### Stale git worktrees (report only, macOS and Linux for now)
 
 With `--mode artifacts`, `all` (when roots are set) or `worktrees`, buildbroom also lists linked git worktrees
 under your roots that look abandoned:
@@ -125,7 +140,7 @@ Active worktrees are not listed.
    junctions/symlinks without going into them, so a pnpm or monorepo workspace link inside
    `node_modules` never takes the real source with it. (Some older PowerShell builds had bugs
    where `Remove-Item -Recurse` followed links. buildbroom does not rely on it.) Scanning and
-   size measuring skip reparse points too. On macOS, `rm -rf` removes a symlink as a link and never enters
+   size measuring skip reparse points too. On macOS and Linux, `rm -rf` removes a symlink as a link and never enters
    it, and scanning and measuring use `find -P` / `du -P`, which never follow links.
 6. **Tool and system folders are never scanned:** `AppData`, `Program Files`, `ProgramData`,
    `Windows`, and tool homes like `~\.vscode`, `~\.cursor`, `~\.nuget`, `~\.gradle`, `~\.cargo`.
@@ -133,6 +148,8 @@ Active worktrees are not listed.
    Packages inside a `node_modules` are never mistaken for projects either.
    On macOS: `/System`, `/Library`, `/Applications`, `/usr`, `/opt` (Homebrew), `~/Library` and tool homes
    such as `~/.nvm`, `~/.cargo`, `~/.gradle`, plus the Flutter SDK found on your `PATH`. Paths are compared case-insensitively, like APFS does.
+   On Linux: `/usr`, `/opt`, `/var`, `/snap`, `/etc`, `/proc` and the other system folders, `~/.local`, `~/.cache`,
+   `~/.config`, `~/snap`, `~/.vscode-server` and the same tool homes.
 7. **No surprise scans.** The default `all` mode only scans for artifacts under roots you passed
    or configured. `-Mode artifacts` without roots scans the current folder.
 8. **Busy or missing tools.** Cache cleanups that could break a running IDE are skipped while that
@@ -142,12 +159,12 @@ Active worktrees are not listed.
 
 ## Options
 
-| Windows | macOS | Default | Meaning |
+| Windows | macOS / Linux | Default | Meaning |
 |---|---|---|---|
-| `-Mode` | `--mode` | `all` | `all`, `caches` or `artifacts`; macOS also has `worktrees` (report only) |
+| `-Mode` | `--mode` | `all` | `all`, `caches` or `artifacts`; macOS and Linux also have `worktrees` (report only) |
 | `-Roots` | `--roots` | from config, else none | one or more folders to scan for artifacts (comma-separated or repeated) |
 | `-OlderThanDays` | `--older-than-days` | `7` | keep artifacts changed more recently than this |
-| `-TempDays` | | `3` | keep Temp entries newer than this (macOS cleans its temp folder itself) |
+| `-TempDays` | | `3` | keep Temp entries newer than this (macOS cleans its temp folder itself; Linux keeps `/tmp` entries for 7 days) |
 | `-MaxDepth` | `--max-depth` | `8` | how deep to scan under each root |
 | | `--stale-days` | `30` | report worktrees whose last commit is older than this (`staleDays` in the config) |
 | `-Exclude` | `--exclude` | | wildcard paths to skip, e.g. `*\keep-me\*` / `*/keep-me/*` |
@@ -158,7 +175,7 @@ Active worktrees are not listed.
 | | `--schedule` / `--unschedule` | | install or remove the weekly run (see [Running it regularly](#running-it-regularly)) |
 | `-Config` | `--config` | see below | config file to read |
 
-## JSON output (macOS)
+## JSON output (macOS and Linux)
 
 `--json` prints the whole report as one JSON object on stdout, for scripts, CI or a scheduled run. Progress
 lines go to stderr, so `unix/buildbroom.sh --json --roots ~/code > report.json` gives a clean file. Every row is
@@ -189,10 +206,11 @@ So you don't have to type your roots every time, put them in
 }
 ```
 
-On macOS the file is `~/.config/buildbroom/config.json` (or under `$XDG_CONFIG_HOME`), with paths like
-`"~/code"`. It is read with the built-in `plutil` (macOS 12 or later).
+On macOS and Linux the file is `~/.config/buildbroom/config.json` (or under `$XDG_CONFIG_HOME`), with paths like
+`"~/code"`. macOS reads it with the built-in `plutil` (macOS 12 or later). Linux uses a small JSON reader built into
+the script, so no `jq` or Python is needed.
 
-On macOS the config can also list your own report-only folders under `"watch"`, for anything big that is not on
+On macOS and Linux the config can also list your own report-only folders under `"watch"`, for anything big that is not on
 the cache list (a VM bundle, IDE indexes, a game library ...). They are measured and shown, never deleted:
 
 ```json
@@ -227,6 +245,12 @@ unix/buildbroom.sh --unschedule                                # remove it
 - The agent stores the script's path: run `--schedule` again if you move the repo. Folders macOS protects
   (Desktop, Documents, Downloads, iCloud Drive) need Full Disk Access for `/bin/bash` to be scanned in the
   background, and buildbroom warns about them.
+
+On Linux, the same `--schedule` / `--unschedule` installs a systemd user timer (`~/.config/systemd/user/buildbroom.timer`
+and `.service`), weekly on Monday 10:00, run at the next boot if it was missed. Output goes to the journal:
+`journalctl --user -u buildbroom`. User timers run only while you are logged in, unless you turn on
+`loginctl enable-linger`. Without a systemd user session (WSL without systemd, some containers), `--schedule`
+prints the command line to put into cron or Windows Task Scheduler instead.
 
 ## Contributing
 

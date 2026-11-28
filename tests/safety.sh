@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Safety test for buildbroom's artifact cleanup on unix (macOS today).
+# Safety test for buildbroom on unix (macOS and Linux).
 #
 # Builds a throwaway fixture tree, runs buildbroom with --apply and checks that exactly the
 # right folders are gone and everything else survives. Exits 1 if any check fails.
 #
 # Run locally:  bash tests/safety.sh
 # BB_BASH picks the shell that runs buildbroom (CI uses /bin/bash to test bash 3.2).
+# BB_TEST_OS picks the platform checks (Darwin or Linux; default: uname -s).
 
 here=$(cd -P -- "$(dirname -- "$0")" && pwd -P) || exit 2
 script="$here/../unix/buildbroom.sh"
@@ -16,6 +17,12 @@ mkdir -p "$F" && F=$(cd -P -- "$F" && pwd -P) || exit 2
 trap 'rm -rf "$F"' EXIT
 # buildbroom saves sizes for the next run under the config dir: keep them in the fixture.
 export XDG_CONFIG_HOME="$F/xdg"
+# Caches follow XDG on Linux: with a fake HOME they must resolve inside it. /tmp cleanup
+# (Linux) looks at an empty fixture folder, never at the real /tmp.
+unset XDG_CACHE_HOME XDG_DATA_HOME
+export BB_TMP_DIR="$F/tmpdir"
+mkdir -p "$BB_TMP_DIR"
+os=${BB_TEST_OS:-$(uname -s)}
 
 failed=0
 check() {
@@ -33,6 +40,23 @@ there() { [ -e "$1" ] || [ -L "$1" ]; }
 not_in() { ! grep -qF -- "$1" <<<"$2"; }
 # Set everything under a path (symlinks excluded, so they stay fresh) to an old date.
 set_old() { find -P "$1" ! -type l -exec touch -t 202001010000 {} +; }
+# One value from a JSON file: jx FILE KEY.PATH (plutil on macOS, python3 elsewhere).
+jx() {
+    if have plutil; then plutil -extract "$2" raw -o - "$1" 2>/dev/null; return; fi
+    python3 - "$1" "$2" <<'PY' 2>/dev/null
+import json, sys
+v = json.load(open(sys.argv[1]))
+for k in sys.argv[2].split('.'):
+    v = v[int(k)] if isinstance(v, list) else v[k]
+if v is None: sys.exit(1)
+print(str(v).lower() if isinstance(v, bool) else v)
+PY
+}
+# shellcheck disable=SC2329  # called through check()
+json_ok() {
+    if have plutil; then plutil -convert json -o /dev/null "$1"; else python3 -m json.tool "$1" >/dev/null; fi
+}
+have() { command -v "$1" >/dev/null 2>&1; }
 bb() {
     "$bb_bash" "$script" --mode artifacts --roots "$F" --config "$F/none.json" "$@" || {
         echo "buildbroom exited with $?"; exit 1; }
@@ -90,12 +114,13 @@ check 'non-git node_modules still kept'    there "$F/nogit/node_modules"
 check 'symlinked target is not a candidate' there "$F/repo/target"
 
 printf '\n== tool folders under a root are never scanned (--no-git-check)\n'
-mkdir -p "$F/home/Library/app/node_modules/m" "$F/home/.nvm/v20/lib/node_modules/n" "$F/home/code/node_modules/c"
-for d in "$F/home/Library/app" "$F/home/.nvm/v20/lib" "$F/home/code"; do echo '{}' > "$d/package.json"; done
+if [ "$os" = Darwin ]; then tool_dir="$F/home/Library/app"; else tool_dir="$F/home/.local/share/app"; fi
+mkdir -p "$tool_dir/node_modules/m" "$F/home/.nvm/v20/lib/node_modules/n" "$F/home/code/node_modules/c"
+for d in "$tool_dir" "$F/home/.nvm/v20/lib" "$F/home/code"; do echo '{}' > "$d/package.json"; done
 set_old "$F/home"
 HOME="$F/home" "$bb_bash" "$script" --mode artifacts --roots "$F/home" --config "$F/none.json" \
     --apply --older-than-days 0 --no-git-check >/dev/null
-check 'node_modules under ~/Library kept'  there "$F/home/Library/app/node_modules"
+check "node_modules under ${tool_dir#"$F/home/"} kept" there "$tool_dir/node_modules"
 check 'node_modules under ~/.nvm kept'     there "$F/home/.nvm/v20/lib/node_modules"
 check 'node_modules in a project deleted'  gone  "$F/home/code/node_modules"
 
@@ -111,21 +136,39 @@ PATH="$sdk/bin:$PATH" "$bb_bash" "$script" --mode artifacts --roots "$F/home" --
 check '.dart_tool inside the SDK kept'     there "$sdk/packages/flutter_tools/.dart_tool"
 check '.dart_tool in an app deleted'       gone  "$F/home/app/.dart_tool"
 
-printf '\n== a root under ~/Library is refused (any letter case)\n'
-out=$("$bb_bash" "$script" --mode artifacts --roots "$HOME/Library" --config "$F/none.json" 2>&1)
-check 'Library root skipped'               grep -q 'tool/system folder, skipped' <<<"$out"
-out=$("$bb_bash" "$script" --mode artifacts --roots "$HOME/library" --config "$F/none.json" 2>&1)
-check 'library root skipped'               grep -q 'tool/system folder, skipped' <<<"$out"
+if [ "$os" = Darwin ]; then
+    printf '\n== a root under ~/Library is refused (any letter case)\n'
+    out=$("$bb_bash" "$script" --mode artifacts --roots "$HOME/Library" --config "$F/none.json" 2>&1)
+    check 'Library root skipped'           grep -q 'tool/system folder, skipped' <<<"$out"
+    out=$("$bb_bash" "$script" --mode artifacts --roots "$HOME/library" --config "$F/none.json" 2>&1)
+    check 'library root skipped'           grep -q 'tool/system folder, skipped' <<<"$out"
+else
+    printf '\n== system and tool roots are refused\n'
+    mkdir -p "$F/home/.local/share"
+    out=$(HOME="$F/home" "$bb_bash" "$script" --mode artifacts --roots "$F/home/.local/share" --config "$F/none.json" 2>&1)
+    check 'home .local/share root skipped'    grep -q 'tool/system folder, skipped' <<<"$out"
+    out=$("$bb_bash" "$script" --mode artifacts --roots /usr/lib --config "$F/none.json" 2>&1)
+    check '/usr/lib root skipped'          grep -q 'tool/system folder, skipped' <<<"$out"
+fi
 
 printf '\n== default mode without roots does not scan the current folder\n'
 out=$(cd "$F/repo" && "$bb_bash" "$script" --config "$F/none.json" 2>&1)
 check 'artifacts skipped without roots'    grep -q 'Artifacts skipped' <<<"$out"
 
 printf '\n== roots come from the config file\n'
-mkdir -p "$F/cfgroot"
+# Run from an empty folder: if the config were not read, only that folder gets scanned.
+mkdir -p "$F/cfgroot" "$F/empty"
 printf '{ "roots": ["%s"], "olderThanDays": 3 }\n' "$F/cfgroot" > "$F/config.json"
-out=$(cd / && "$bb_bash" "$script" --mode artifacts --config "$F/config.json" 2>&1)
+out=$(cd "$F/empty" && "$bb_bash" "$script" --mode artifacts --config "$F/config.json" 2>&1)
 check 'config root scanned'                grep -qF "Scanning $F/cfgroot" <<<"$out"
+mkdir -p "$F/cfg \"q\" root"
+printf '{ "exclude": [], "roots": [ "%s/cfg \\"q\\" root" ],\n  "other": { "roots": ["/nope"] } }\n' "$F" > "$F/config2.json"
+out=$(cd "$F/empty" && "$bb_bash" "$script" --mode artifacts --config "$F/config2.json" 2>&1)
+check 'escaped quotes in a config root'    grep -qF "Scanning $F/cfg \"q\" root" <<<"$out"
+check 'nested keys are not read as roots'  not_in '/nope' "$out"
+printf '{ "roots": ["D:\\code"], }\n' > "$F/bad.json"
+out=$(cd "$F/empty" && "$bb_bash" "$script" --mode artifacts --config "$F/bad.json" 2>&1)
+check 'invalid config is reported'         grep -qF "Could not read config $F/bad.json" <<<"$out"
 
 printf '\n== Docker build cache is measured from docker system df (fake docker, isolated HOME and PATH)\n'
 # Only the fake docker and the base system tools are on PATH, and HOME is a fixture, so
@@ -189,9 +232,9 @@ j="$F/json"; odd="$j/we\"ird\\dir"
 mkdir -p "$odd/node_modules/x"; echo '{}' > "$odd/package.json"; set_old "$odd/node_modules"
 "$bb_bash" "$script" --json --mode artifacts --roots "$j" --no-git-check --config "$F/none.json" \
     >"$F/out.json" 2>"$F/err.txt"; rc=$?
-jget() { plutil -extract "$1" raw -o - "$F/out.json" 2>/dev/null; }
+jget() { jx "$F/out.json" "$1"; }
 check 'exit code 0'                        [ "$rc" = 0 ]
-check 'stdout is valid JSON'               plutil -convert json -o /dev/null "$F/out.json"
+check 'stdout is valid JSON'               json_ok "$F/out.json"
 check 'progress went to stderr'            grep -q 'DRY RUN' "$F/err.txt"
 check 'no table on stdout'                 not_in 'Reclaimable:' "$(cat "$F/out.json")"
 check 'apply is false in a dry run'        [ "$(jget apply)" = false ]
@@ -200,39 +243,70 @@ check 'artifact status'                    [ "$(jget items.0.status)" = 'would d
 check 'newestWrite is ISO 8601 UTC'        grep -qE '^2020-01-0[12]T[0-9:]{8}Z$|^2019-12-31T[0-9:]{8}Z$' <<<"$(jget items.0.newestWrite)"
 check 'nothing deleted by --json'          there "$odd/node_modules/x"
 
-printf '\n== --schedule writes a launch agent and runs nothing (fake HOME and launchctl)\n'
-sh_home="$F/shome"; sfake="$F/sfakebin"; calls="$F/launchctl.log"
-mkdir -p "$sh_home" "$sfake" "$F/sched/A&B/proj/node_modules/m"
-printf '#!/bin/sh\necho "$*" >> %s\n' "'$calls'" > "$sfake/launchctl"; chmod +x "$sfake/launchctl"
-echo '{}' > "$F/sched/A&B/proj/package.json"; set_old "$F/sched"
-agent="$sh_home/Library/LaunchAgents/local.buildbroom.plist"
-sbb() { HOME="$sh_home" PATH="$sfake:$PATH" "$bb_bash" "$script" --config "$F/none.json" "$@" 2>&1; }
-sched_args() {   # the scheduled command line, one argument per line
-    local i=0 v
-    while v=$(plutil -extract "ProgramArguments.$i" raw -o - "$agent" 2>/dev/null); do
-        printf '%s\n' "$v"; i=$(( i + 1 ))
-    done
-}
-out=$(sbb --schedule); rc=$?
-check 'schedule exits 0'                   [ "$rc" = 0 ]
-check 'agent is a valid plist'             plutil -lint -s "$agent"
-check 'default is --mode caches'           [ "$(sched_args | sed -n 3,4p | tr '\n' ' ')" = '--mode caches ' ]
-check 'scheduled run always applies'       [ "$(sched_args | tail -n 1)" = '--apply' ]
-check 'no roots in a caches schedule'      not_in '--roots' "$(sched_args)"
-check 'PATH is kept for the agent'         [ "$(plutil -extract EnvironmentVariables.PATH raw -o - "$agent")" = "$sfake:$PATH" ]
-check 'launchctl bootstrap called'         grep -q '^bootstrap gui/' "$calls"
-out=$(sbb --schedule --mode artifacts); rc=$?
-check 'artifacts schedule without roots refused' [ "$rc" != 0 ]
-check 'refusal explains why'               grep -q 'needs --roots' <<<"$out"
-out=$(cd "$F/sched" && sbb --schedule --mode artifacts --roots 'A&B' --no-git-check --older-than-days 0)
-check 'relative root stored as absolute, & escaped' grep -qxF "$F/sched/A&B" <<<"$(sched_args)"
-check 'options kept'                       grep -qx -- '--no-git-check' <<<"$(sched_args)"
-check 'schedule itself deleted nothing'    there "$F/sched/A&B/proj/node_modules/m"
-out=$(sbb --unschedule)
-check 'unschedule removes the agent'       gone "$agent"
-check 'launchctl bootout called'           grep -q '^bootout gui/.*/local.buildbroom$' "$calls"
-out=$(sbb --unschedule)
-check 'unschedule twice is fine'           grep -q 'No scheduled run found' <<<"$out"
+if [ "$os" = Darwin ]; then
+    printf '\n== --schedule writes a launch agent and runs nothing (fake HOME and launchctl)\n'
+    sh_home="$F/shome"; sfake="$F/sfakebin"; calls="$F/launchctl.log"
+    mkdir -p "$sh_home" "$sfake" "$F/sched/A&B/proj/node_modules/m"
+    printf '#!/bin/sh\necho "$*" >> %s\n' "'$calls'" > "$sfake/launchctl"; chmod +x "$sfake/launchctl"
+    echo '{}' > "$F/sched/A&B/proj/package.json"; set_old "$F/sched"
+    agent="$sh_home/Library/LaunchAgents/local.buildbroom.plist"
+    sbb() { HOME="$sh_home" PATH="$sfake:$PATH" "$bb_bash" "$script" --config "$F/none.json" "$@" 2>&1; }
+    sched_args() {   # the scheduled command line, one argument per line
+        local i=0 v
+        while v=$(plutil -extract "ProgramArguments.$i" raw -o - "$agent" 2>/dev/null); do
+            printf '%s\n' "$v"; i=$(( i + 1 ))
+        done
+    }
+    out=$(sbb --schedule); rc=$?
+    check 'schedule exits 0'                   [ "$rc" = 0 ]
+    check 'agent is a valid plist'             plutil -lint -s "$agent"
+    check 'default is --mode caches'           [ "$(sched_args | sed -n 3,4p | tr '\n' ' ')" = '--mode caches ' ]
+    check 'scheduled run always applies'       [ "$(sched_args | tail -n 1)" = '--apply' ]
+    check 'no roots in a caches schedule'      not_in '--roots' "$(sched_args)"
+    check 'PATH is kept for the agent'         [ "$(plutil -extract EnvironmentVariables.PATH raw -o - "$agent")" = "$sfake:$PATH" ]
+    check 'launchctl bootstrap called'         grep -q '^bootstrap gui/' "$calls"
+    out=$(sbb --schedule --mode artifacts); rc=$?
+    check 'artifacts schedule without roots refused' [ "$rc" != 0 ]
+    check 'refusal explains why'               grep -q 'needs --roots' <<<"$out"
+    out=$(cd "$F/sched" && sbb --schedule --mode artifacts --roots 'A&B' --no-git-check --older-than-days 0)
+    check 'relative root stored as absolute, & escaped' grep -qxF "$F/sched/A&B" <<<"$(sched_args)"
+    check 'options kept'                       grep -qx -- '--no-git-check' <<<"$(sched_args)"
+    check 'schedule itself deleted nothing'    there "$F/sched/A&B/proj/node_modules/m"
+    out=$(sbb --unschedule)
+    check 'unschedule removes the agent'       gone "$agent"
+    check 'launchctl bootout called'           grep -q '^bootout gui/.*/local.buildbroom$' "$calls"
+    out=$(sbb --unschedule)
+    check 'unschedule twice is fine'           grep -q 'No scheduled run found' <<<"$out"
+else
+    printf '\n== --schedule writes a systemd user timer and runs nothing (fake systemctl)\n'
+    sfake="$F/sfakebin"; calls="$F/systemctl.log"; units="$XDG_CONFIG_HOME/systemd/user"
+    mkdir -p "$sfake" "$F/sched/A&B %x/proj/node_modules/m"
+    printf '#!/bin/sh\necho "$*" >> %s\n' "'$calls'" > "$sfake/systemctl"; chmod +x "$sfake/systemctl"
+    echo '{}' > "$F/sched/A&B %x/proj/package.json"; set_old "$F/sched"
+    sbb() { PATH="$sfake:$PATH" "$bb_bash" "$script" --config "$F/none.json" "$@" 2>&1; }
+    out=$(sbb --schedule); rc=$?
+    check 'schedule exits 0'               [ "$rc" = 0 ]
+    check 'service unit written'           grep -q '^ExecStart=' "$units/buildbroom.service"
+    check 'timer is weekly and persistent' grep -q '^Persistent=true' "$units/buildbroom.timer"
+    check 'default is --mode caches'       grep -qE '^ExecStart=.* "--mode" "caches" .*"--apply"$' "$units/buildbroom.service"
+    check 'timer enabled'                  grep -q '^--user enable --now buildbroom.timer' "$calls"
+    out=$(sbb --schedule --mode artifacts); rc=$?
+    check 'artifacts schedule without roots refused' [ "$rc" != 0 ]
+    check 'refusal explains why'           grep -q 'needs --roots' <<<"$out"
+    out=$(cd "$F/sched" && sbb --schedule --mode artifacts --roots 'A&B %x' --no-git-check --older-than-days 0)
+    check 'relative root stored as absolute, % escaped' grep -qF "\"$F/sched/A&B %%x\"" "$units/buildbroom.service"
+    check 'options kept'                   grep -qF '"--no-git-check"' "$units/buildbroom.service"
+    check 'schedule itself deleted nothing' there "$F/sched/A&B %x/proj/node_modules/m"
+    out=$(sbb --unschedule)
+    check 'unschedule removes the units'   gone "$units/buildbroom.timer"
+    check 'timer disabled'                 grep -q '^--user disable --now buildbroom.timer' "$calls"
+    out=$(sbb --unschedule)
+    check 'unschedule twice is fine'       grep -q 'No scheduled run found' <<<"$out"
+    : > "$calls"
+    out=$(PATH="/usr/bin:/bin" "$bb_bash" "$script" --config "$F/none.json" --schedule 2>&1); rc=$?
+    check 'no systemd: schedule refused'   [ "$rc" != 0 ]
+    check 'no systemd: command line shown' grep -qE -- '--mode caches .*--apply' <<<"$out"
+fi
 
 printf '\n== config watch paths are reported, and growth since the last run is shown\n'
 grow="$F/grow dir"; mkdir -p "$grow" "$F/whome"
@@ -251,10 +325,36 @@ out=$(wbb)
 check 'growth shown on the next run'       grep -qE '\+20 MB +watch +'"$grow"'$' <<<"$out"
 HOME="$F/whome" PATH="/usr/bin:/bin:/usr/sbin:/sbin" XDG_CONFIG_HOME="$F/wxdg" \
     "$bb_bash" "$script" --mode caches --config "$F/watch.json" --json >"$F/w.json" 2>/dev/null
-check 'JSON previousBytes is set'          grep -qE '"kind": "watch".*"previousBytes": 26214400,' "$F/w.json"
-check 'JSON lastRun is set'                grep -qE '^20[0-9-]{8}T' <<<"$(plutil -extract lastRun raw -o - "$F/w.json")"
+# 25 MB of files, plus the folder's own block on some file systems (4 KB on ext4).
+check 'JSON previousBytes is set'          grep -qE '"kind": "watch".*"previousBytes": 262[0-9]{5},' "$F/w.json"
+check 'JSON lastRun is set'                grep -qE '^20[0-9-]{8}T' <<<"$(jx "$F/w.json" lastRun)"
 out=$(wbb)
 check 'no growth when nothing changed'     not_in 'Grew most' "$out"
+
+if [ "$os" = Linux ]; then
+    printf '\n== your old /tmp entries are removed, sockets, links and fresh ones are kept\n'
+    t="$BB_TMP_DIR"
+    mkdir -p "$t/old-dir/sub" "$t/fresh-dir" "$t/with-pipe" "$t/tmux-1000" "$F/tmp-target"
+    echo x > "$t/old-dir/sub/f"; echo x > "$t/old-file"; echo x > "$t/fresh-dir/f"
+    echo x > "$t/tmux-1000/default"; echo keep > "$F/tmp-target/f"
+    mkfifo "$t/with-pipe/fifo"
+    ln -s "$F/tmp-target" "$t/old-link"
+    for p in "$t/old-dir" "$t/old-file" "$t/with-pipe" "$t/tmux-1000" "$F/tmp-target"; do set_old "$p"; done
+    touch -h -t 202001010000 "$t/old-link"                  # an old link: kept because it is a link
+    tbb() { HOME="$F/thome" PATH="/usr/bin:/bin" "$bb_bash" "$script" --mode caches --config "$F/none.json" "$@" 2>&1; }
+    mkdir -p "$F/thome"
+    out=$(tbb)
+    check 'dry run reports the old entries' grep -qE 'would clean +Your .* entries untouched for 7 days' <<<"$out"
+    check 'dry run removes nothing'        there "$t/old-dir/sub/f"
+    tbb --apply >/dev/null
+    check 'old folder removed'             gone "$t/old-dir"
+    check 'old file removed'               gone "$t/old-file"
+    check 'fresh folder kept'              there "$t/fresh-dir/f"
+    check 'folder with a pipe kept'        there "$t/with-pipe/fifo"
+    check 'tmux folder kept'               there "$t/tmux-1000/default"
+    check 'symlink kept'                   there "$t/old-link"
+    check 'symlink target kept'            there "$F/tmp-target/f"
+fi
 
 printf '\n== unknown options are rejected\n'
 # shellcheck disable=SC2329

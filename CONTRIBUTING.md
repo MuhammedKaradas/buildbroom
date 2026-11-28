@@ -36,15 +36,15 @@ deleted and what survived. It never touches your real projects. Run it before ev
 - **Build folder:** add it to `$ArtifactRules` with the marker files that must sit next to it. A rule without a
   specific marker (for example `build` next to any file) is not accepted.
 - If it is big but not safe to delete automatically, add it to `$WatchOnly` so it is only reported.
-- **On macOS / unix:** caches and report-only items go in `os_register_caches` in `unix/lib/macos.sh`
-  (`add_cache` / `add_watch`, the arguments are explained in `unix/lib/common.sh`). Build folder rules are
+- **On macOS / Linux:** caches and report-only items go in `os_register_caches` in `unix/lib/macos.sh` or
+  `unix/lib/linux.sh` (`add_cache` / `add_watch`, the arguments are explained in `unix/lib/common.sh`). Build folder rules are
   shared by every unix platform: `ARTIFACT_RULES` in `unix/lib/common.sh`. Keep the scripts bash 3.2
   compatible and use only flags that BSD and GNU tools both have.
 - Update both READMEs (`README.md`, `README.tr.md`).
 
-Linux support is planned (#2): it goes in `unix/lib/linux.sh`, which fills the same `os_*` hooks as
-`unix/lib/macos.sh` and may redefine any function of `unix/lib/common.sh`. Comment on the issue before starting, so
-the approach can be agreed.
+`unix/lib/macos.sh` and `unix/lib/linux.sh` only fill the `os_*` hooks of `unix/lib/common.sh` (and may redefine
+any of its functions); the safety rules live in `common.sh` alone. `BB_TEST_OS=Linux` runs the Linux checks of
+`tests/safety.sh`; CI runs them on Ubuntu.
 
 ## Branches
 
@@ -68,7 +68,7 @@ We use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/), i
 
 - Fill in the PR template.
 - CI runs PSScriptAnalyzer and the safety test on Windows PowerShell 5.1 and PowerShell 7, ShellCheck and the
-  unix safety test on macOS with bash 3.2 and bash 5, and a secret scan
+  unix safety test on macOS with bash 3.2 and bash 5 and on Ubuntu, and a secret scan
   (gitleaks) over the PR's commits. A token or key that was committed must be revoked, not just removed in a later
   commit.
 - Dependabot opens weekly PRs for outdated GitHub Actions.
@@ -82,7 +82,7 @@ We use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/), i
    git push origin v0.1.0
    ```
 3. The `Release` workflow checks that the tag matches `$Version` and `BB_VERSION`, runs both safety tests, builds
-   `buildbroom-<version>-windows.zip` and `buildbroom-<version>-macos.zip`, each with a SHA256 file, and creates a
+   `buildbroom-<version>-windows.zip` and `buildbroom-<version>-unix.zip` (macOS and Linux), each with a SHA256 file, and creates a
    **draft** GitHub Release with all four. To try the packaging without a tag, run the workflow by hand
    (Actions → Release → Run workflow): it only uploads the zips as artifacts.
 4. Review the notes on the Release page and publish it. Tags containing `-` (`v0.2.0-beta.1`) are marked as

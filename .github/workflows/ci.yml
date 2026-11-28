@@ -1,6 +1,6 @@
 name: CI
 
-# Lint the scripts and run the safety tests: Windows (PowerShell 5.1 and 7) and macOS (bash 3.2 and 5).
+# Lint the scripts and run the safety tests: Windows (PowerShell 5.1 and 7), macOS (bash 3.2 and 5) and Linux.
 on:
   push:
     branches: [main]
@@ -65,3 +65,21 @@ jobs:
 
       - name: Dry run (caches)
         run: '"$BB_BASH" unix/buildbroom.sh --mode caches'
+
+  # The same unix script on Linux (GNU tools, mawk as awk, dash as sh).
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: ShellCheck
+        run: shellcheck -x unix/buildbroom.sh tests/safety.sh
+
+      - name: Safety test
+        run: |
+          bash --version | head -1
+          awk -W version 2>/dev/null | head -1 || true
+          bash tests/safety.sh
+
+      - name: Dry run (caches)
+        run: bash unix/buildbroom.sh --mode caches
