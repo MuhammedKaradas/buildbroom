@@ -7,7 +7,7 @@
 # marker files, git check-ignore, newest-write age check, never following symlinks)
 # live only in this file, so every platform gets the same ones.
 
-BB_VERSION='0.1.0'
+BB_VERSION='0.2.0'
 TAB=$(printf '\t')
 
 # ---------------------------------------------------------------- options (defaults)

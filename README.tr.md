@@ -186,7 +186,7 @@ temiz bir dosya üretir. Atlanan ve korunanlar dahil her satır yer alır. `name
 
 ```json
 {
-  "version": "0.1.0", "os": "macOS", "mode": "artifacts", "apply": false,
+  "version": "0.2.0", "os": "macOS", "mode": "artifacts", "apply": false,
   "freeBytes": 201265348608, "freeBytesAfter": null, "reclaimableBytes": 1880000000,
   "items": [
     {"kind": "artifact", "name": null, "path": "/Users/me/code/app/node_modules", "bytes": 1880000000,

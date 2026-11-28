@@ -5,7 +5,7 @@
 - Global caches + per-project artifacts with marker / git-ignore / age checks
 - Junction-safe deletion
 
-## v0.2: macOS + Linux
+## v0.2: macOS + Linux (done)
 - macOS (done, #1): `unix/buildbroom.sh` (bash 3.2+) with the same options as `--flags` and the same
   safety rules; shared logic in `unix/lib/common.sh`, platform locations in `unix/lib/macos.sh`
 - Linux (done, #2): `unix/lib/linux.sh` on top of the same core: XDG cache locations, pip, old IDE caches,
