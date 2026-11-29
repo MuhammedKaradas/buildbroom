@@ -84,13 +84,14 @@ try {
     Set-Content "$F\repo\dist\out.js" 'committed'
     Set-Content "$F\repo\bin\Debug\net8\app.dll" 'dll'
     Set-Content "$F\repo\build\script.sh" 'no marker next to this build folder'
-    Set-Content "$F\repo\.gitignore" "node_modules/`nbin/`nobj/"
+    Set-Content "$F\repo\.gitignore" "node_modules/`nbin/`nobj/`ndist/"
     Set-Content "$F\nogit\package.json" '{}'
     Set-Content "$F\nogit\node_modules\x\i.js" 'y'
     cmd /c mklink /J "$F\repo\node_modules\shared-pkg" "$F\shared\pkg" | Out-Null
 
     git -C "$F\repo" init -q
     git -C "$F\repo" add -A
+    git -C "$F\repo" add -f dist                               # ignored, but its files are tracked
     git -C "$F\repo" -c user.name=test -c user.email=test@example.com commit -qm init
 
     foreach ($p in "$F\repo\node_modules", "$F\repo\obj", "$F\repo\dist", "$F\repo\bin", "$F\nogit\node_modules") { Set-Old $p }
@@ -159,6 +160,46 @@ try {
     $out = Invoke-Env (Get-FakeHome $gh) @('-Mode', 'caches', '-Config', "$F\none.json", '-Apply')
     Assert 'Gradle cache cleaned once it stopped'    (-not (Test-Path "$gh\.gradle\caches"))
 
+    Write-Host "`n== without git on PATH, artifacts are refused, not guessed"
+    New-Item -ItemType Directory -Force -Path "$F\ng\proj\node_modules\x" | Out-Null
+    Set-Content "$F\ng\proj\package.json" '{}'; Set-Old "$F\ng"
+    $out = Invoke-Env @{ PATH = $SafePath } @('-Mode', 'artifacts', '-Roots', "$F\ng", '-Config', "$F\none.json", '-Apply', '-OlderThanDays', '0')
+    Assert 'refused without git'                     ($rc -ne 0 -and $out -match 'git is not on PATH')
+    Assert 'nothing deleted without git'             (Test-Path "$F\ng\proj\node_modules\x")
+
+    Write-Host "`n== a config with a bad value stops the run (its excludes are not lost)"
+    @{ roots = @("$F\ng"); exclude = @('*\proj\*'); olderThanDays = 'a week' } | ConvertTo-Json | Set-Content "$F\badcfg.json"
+    $out = Invoke-Env @{} @('-Mode', 'artifacts', '-Config', "$F\badcfg.json", '-Apply', '-NoGitCheck')
+    Assert 'bad config stops the run'                ($rc -ne 0 -and $out -match 'could not read config')
+    Assert 'nothing deleted with a bad config'       (Test-Path "$F\ng\proj\node_modules\x")
+
+    Write-Host "`n== -Exclude lists with spaces, and config excludes next to -Exclude"
+    foreach ($n in 'keepa', 'keepb', 'keepc', 'drop') {
+        New-Item -ItemType Directory -Force -Path "$F\ex\$n\node_modules\x" | Out-Null
+        Set-Content "$F\ex\$n\package.json" '{}'
+    }
+    Set-Old "$F\ex"
+    @{ exclude = @('*\keepc\*') } | ConvertTo-Json | Set-Content "$F\excfg.json"
+    $null = Invoke-Env @{} @('-Mode', 'artifacts', '-Roots', "$F\ex", '-Config', "$F\excfg.json", '-Apply', '-NoGitCheck',
+        '-OlderThanDays', '0', '-Exclude', '*\keepa\*, *\keepb\*')
+    Assert 'first pattern of the list kept'          (Test-Path "$F\ex\keepa\node_modules")
+    Assert 'pattern after ", " kept'                 (Test-Path "$F\ex\keepb\node_modules")
+    Assert 'config exclude kept next to -Exclude'    (Test-Path "$F\ex\keepc\node_modules")
+    Assert 'the rest deleted'                        (-not (Test-Path "$F\ex\drop\node_modules"))
+
+    Write-Host "`n== a junction root to AppData is refused, and other users' AppData is never scanned"
+    cmd /c mklink /J "$F\lalink" "$env:LOCALAPPDATA" | Out-Null
+    $out = Invoke-Env @{} @('-Mode', 'artifacts', '-Roots', "$F\lalink", '-Config', "$F\none.json")
+    Assert 'junction root to AppData skipped'        ($out -match 'tool/system folder, skipped')
+    cmd /c "rmdir `"$F\lalink`""
+    New-Item -ItemType Directory -Force -Path "$F\Users\other\AppData\Local\app\node_modules\x", "$F\Users\other\code\node_modules\x" | Out-Null
+    Set-Content "$F\Users\other\NTUSER.DAT" 'x'
+    Set-Content "$F\Users\other\AppData\Local\app\package.json" '{}'; Set-Content "$F\Users\other\code\package.json" '{}'
+    Set-Old "$F\Users"
+    $null = Invoke-Env @{} @('-Mode', 'artifacts', '-Roots', "$F\Users", '-Config', "$F\none.json", '-Apply', '-NoGitCheck', '-OlderThanDays', '0')
+    Assert "other user's AppData kept"               (Test-Path "$F\Users\other\AppData\Local\app\node_modules\x")
+    Assert "other user's project cleaned"            (-not (Test-Path "$F\Users\other\code\node_modules"))
+
     Write-Host "`n== -Json prints only valid JSON on stdout"
     $jd = "$F\json\a b'c [x]"
     [void][IO.Directory]::CreateDirectory("$jd\node_modules\x")
@@ -184,6 +225,8 @@ try {
     git init -q -b main "$w\main"
     Set-Content "$w\main\a.txt" 'a'; g -C "$w\main" add -A; g -C "$w\main" commit -qm init
     git -C "$w\main" worktree add -q -b merged-feature "$w\merged" 2>$null
+    Set-Content "$w\main\m.txt" 'm'; g -C "$w\main" add -A; g -C "$w\main" commit -qm 'main moves on'
+    git -C "$w\main" worktree add -q -b just-created "$w\fresh" 2>$null     # at main's tip, made just now
     git -C "$w\main" worktree add -q -b old-feature "$w\old" 2>$null
     Set-Content "$w\old\b.txt" 'b'; g -C "$w\old" add -A
     $env:GIT_COMMITTER_DATE = '2020-01-01T00:00:00'
@@ -201,6 +244,7 @@ try {
     Assert 'old worktree reported with its age'      ((Get-Wt "$w\old").status -match 'last commit \d+ d ago; HAS UNCOMMITTED CHANGES')
     Assert 'gone worktree reported'                  ((Get-Wt "$w\gone").status -match 'folder is gone')
     Assert 'active worktree not reported'            ($null -eq (Get-Wt "$w\active"))
+    Assert 'new worktree at the tip not reported'    ($null -eq (Get-Wt "$w\fresh"))
     Assert 'main worktree not reported'              ($null -eq (Get-Wt "$w\main"))
     $out = Invoke-Env @{} @('-Mode', 'worktrees', '-Roots', $w, '-Config', "$F\none.json")
     Assert 'removal hint shown'                      ($out -match 'git worktree remove <path>')
@@ -237,6 +281,7 @@ try {
     $task = Get-ScheduledTask -TaskName $env:BB_TASK_NAME -ErrorAction SilentlyContinue
     Assert 'schedule exits 0'                        ($rc -eq 0)
     Assert 'task registered'                         ($null -ne $task)
+    Assert 'test task is registered disabled'        ("$($task.State)" -eq 'Disabled')
     $targs = "$($task.Actions[0].Arguments)"
     Assert 'default is -Mode caches'                 ($targs -match '-Mode caches ')
     Assert 'scheduled run always applies, with a log' ($targs -match '-Apply -LogFile ')

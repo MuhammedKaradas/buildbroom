@@ -106,22 +106,32 @@ function Expand-UserPath([string]$p) {
     return [Environment]::ExpandEnvironmentVariables($p)
 }
 # -File passes "a,b" as one string: split comma-separated lists.
-function Split-List($items) { return @($items | ForEach-Object { "$_" -split ',' } | Where-Object { $_ }) }
+function Split-List($items) { return @($items | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
 
 # ---------------------------------------------------------------- config
+# The whole file is read and checked first, then applied. An unreadable config stops the
+# run: going on would lose its excludes while roots stored in a scheduled task still apply.
 $CfgWatch = @()
 if (Test-Path -LiteralPath $Config) {
     try {
-        $cfg = Get-Content -LiteralPath $Config -Raw | ConvertFrom-Json
-        if (-not $Bound.ContainsKey('Roots')         -and $cfg.roots)                   { $Roots = @($cfg.roots) }
-        if (-not $Bound.ContainsKey('OlderThanDays') -and $null -ne $cfg.olderThanDays) { $OlderThanDays = [int]$cfg.olderThanDays }
-        if (-not $Bound.ContainsKey('StaleDays')     -and $null -ne $cfg.staleDays)     { $StaleDays = [int]$cfg.staleDays }
-        if (-not $Bound.ContainsKey('Exclude')       -and $cfg.exclude)                 { $Exclude = @($cfg.exclude) }
-        if ($cfg.watch) { $CfgWatch = @($cfg.watch | ForEach-Object { Expand-UserPath $_ }) }
-    } catch { Warn "Could not read config $Config : $_" }
+        $cfg = Get-Content -LiteralPath $Config -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        $c = @{
+            Roots = @($cfg.roots | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
+            Exclude = @($cfg.exclude | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
+            Watch = @($cfg.watch | Where-Object { $null -ne $_ } | ForEach-Object { Expand-UserPath ([string]$_) })
+            Older = $(if ($null -ne $cfg.olderThanDays) { [int]$cfg.olderThanDays } else { $null })
+            Stale = $(if ($null -ne $cfg.staleDays) { [int]$cfg.staleDays } else { $null })
+        }
+    } catch { Stop-BB "could not read config $Config ($($_.Exception.Message)); fix or remove it. Nothing was cleaned." }
+    if (-not $Bound.ContainsKey('Roots') -and $c.Roots.Count) { $Roots = $c.Roots }
+    if (-not $Bound.ContainsKey('OlderThanDays') -and $null -ne $c.Older) { $OlderThanDays = $c.Older }
+    if (-not $Bound.ContainsKey('StaleDays') -and $null -ne $c.Stale) { $StaleDays = $c.Stale }
+    # Excludes from the config always apply, also next to -Exclude: more excludes is safer.
+    $Exclude = @($Exclude) + $c.Exclude
+    $CfgWatch = $c.Watch
 }
 $Roots = @(Split-List $Roots | ForEach-Object { Expand-UserPath $_ })
-$Exclude = Split-List $Exclude
+$Exclude = @(Split-List $Exclude | ForEach-Object { Expand-UserPath $_ })
 
 # ---------------------------------------------------------------- helpers
 function Format-Size([double]$bytes) {
@@ -175,7 +185,7 @@ function Remove-DirSafe([string]$path) {
     if (-not $Apply) { return $false }
     if (-not (Test-Path -LiteralPath $path)) { return $true }
     if ($path.Contains('%')) { Warn "Skipping path with '%' (cmd would expand it): $path"; return $false }
-    cmd /c "rmdir /s /q `"$path`"" 2>$null
+    cmd /c "rmdir /s /q `"$path`"" 2>$null | Out-Null
     return -not (Test-Path -LiteralPath $path)
 }
 
@@ -234,7 +244,7 @@ $CacheTargets = @(
         dotnet nuget locals http-cache --clear | Out-Null
         dotnet nuget locals plugins-cache --clear | Out-Null }
     }
-    @{ Name = "Temp entries untouched for $TempDays days"; Path = $null; Block = @(); Measure = {
+    @{ Name = "Temp entries untouched for $TempDays days"; Path = $null; Block = @(); Guard = { Get-TempGuard }; Measure = {
             [double]$s = 0
             foreach ($e in (Get-OldTempEntries)) { $s += $e.Bytes }
             $s }
@@ -276,6 +286,17 @@ function Get-DockerBuildCacheBytes {
         return [double]::Parse($m.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture) * $mult
     }
     return [double]0
+}
+
+# TEMP must be a temp folder: never a drive root, the profile folder or a folder above it.
+function Get-TempGuard {
+    $t = "$env:TEMP".TrimEnd('\')
+    if (-not $t -or -not (Test-Path -LiteralPath $t)) { return 'TEMP is not set' }
+    $full = (Resolve-Path -LiteralPath $t).ProviderPath.TrimEnd('\')
+    if ($full.Length -le 3 -or "$U\".StartsWith("$full\", [StringComparison]::OrdinalIgnoreCase)) {
+        return "TEMP is $full, not a temp folder"
+    }
+    return $null
 }
 
 # Top-level Temp entries with nothing inside written for -TempDays days.
@@ -379,6 +400,8 @@ $NeverScan = @(
 ) | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') }
 
 function Test-NeverScan([string]$path) {
+    # Any user's AppData (other profiles under C:\Users): its profile has an NTUSER.DAT.
+    if ((Split-Path -Leaf $path) -eq 'AppData' -and (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $path) 'NTUSER.DAT'))) { return $true }
     foreach ($n in $NeverScan) {
         if ($path -eq $n -or $path.StartsWith("$n\", [StringComparison]::OrdinalIgnoreCase)) { return $true }
     }
@@ -394,7 +417,9 @@ function Test-Marker([string]$parent, [string[]]$markers) {
 }
 
 # 0 = ignored, 1 = tracked/not ignored, 128 = not a git repo
+# A git that fails to start leaves $LASTEXITCODE untouched, so it is set to 128 first.
 function Get-GitIgnoreState([string]$parent, [string]$name) {
+    $global:LASTEXITCODE = 128
     git -C $parent check-ignore -q -- $name 2>$null | Out-Null
     return $LASTEXITCODE
 }
@@ -419,11 +444,35 @@ function Find-Artifacts([string]$root) {
     return $found
 }
 
+# The real path of an existing folder: junctions and symlinks followed, 8.3 short names
+# (C:\Users\JOHNSM~1) expanded, so the never-scan check sees the real location.
+function Get-RealPath([string]$p) {
+    $p = (Resolve-Path -LiteralPath $p).ProviderPath
+    for ($n = 0; $n -lt 16; $n++) {
+        $i = Get-Item -LiteralPath $p -Force
+        if (-not (Test-Reparse $i) -or -not $i.Target) { break }
+        $t = @($i.Target)[0]
+        if (-not [IO.Path]::IsPathRooted($t)) { $t = Join-Path (Split-Path -Parent $p) $t }
+        $p = $t -replace '^\\\\\?\\', ''
+    }
+    $parts = $p.TrimEnd('\').Split('\')
+    $out = $parts[0]
+    foreach ($seg in ($parts | Select-Object -Skip 1)) {
+        if ($seg.Contains('~')) {
+            $long = Get-ChildItem -LiteralPath "$out\" -Filter $seg -Force -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($long) { $seg = $long.Name }
+        }
+        $out = "$out\$seg"
+    }
+    if ($out -notmatch '\\') { $out += '\' }
+    return $out
+}
+
 # Full paths of the usable roots, with a warning for each one that is skipped.
 function Get-ScanRoots {
     foreach ($root in $Roots) {
         if (-not (Test-Path -LiteralPath $root)) { Warn "Root not found: $root"; continue }
-        $root = (Resolve-Path -LiteralPath $root).ProviderPath
+        $root = Get-RealPath $root
         if ($root.Length -gt 3) { $root = $root.TrimEnd('\') }
         if (Test-NeverScan $root) { Warn "Root is a tool/system folder, skipped: $root"; continue }
         $root
@@ -501,9 +550,14 @@ function Test-Worktree($gd, $def, $w) {
     if ($w.Prunable) { Add-Row 'worktree' $null $w.Path 0 'report only: folder is gone (git worktree prune)'; return }
     if (-not (Test-Path -LiteralPath $w.Path)) { return }
     $reasons = @()
+    # Merged: its commit is in the default branch, which has moved on since. A branch still
+    # at the default branch's tip may have been created a minute ago, so the age check decides.
     if ($def -and $w.Head -and $w.Branch -ne ($def -replace '^origin/', '')) {
-        git --git-dir=$gd merge-base --is-ancestor $w.Head $def 2>$null | Out-Null
-        if ($LASTEXITCODE -eq 0) { $reasons += "merged into $def" }
+        $tip = git --git-dir=$gd rev-parse -q --verify "$def^{commit}" 2>$null
+        if ("$tip".Trim() -ne $w.Head) {
+            git --git-dir=$gd merge-base --is-ancestor $w.Head $def 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) { $reasons += "merged into $def" }
+        }
     }
     $ct = git -C $w.Path log -1 --format=%ct 2>$null
     if ($LASTEXITCODE -eq 0 -and "$ct" -match '^\d+$') {
@@ -578,10 +632,18 @@ function Save-History {
         if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
         $out = New-Object System.Collections.Generic.List[string]
         $out.Add("# buildbroom last run $(Get-Epoch)")
+        # Kinds this mode measures: a missing row of such a kind is dropped, not carried over.
         $kinds = @{}; $seen = @{}
+        $measured = switch ($Mode) {
+            'caches' { 'cache', 'watch' }
+            'artifacts' { 'artifact', 'worktree' }
+            'worktrees' { 'worktree' }
+            default { if ($RootsNote) { 'cache', 'watch' } else { 'cache', 'watch', 'artifact', 'worktree' } }
+        }
+        foreach ($m in $measured) { $kinds[$m] = 1 }
         foreach ($r in $script:Rows) {
             $k = Get-RowKey $r
-            $kinds[$r.Kind] = 1; $seen[$k] = 1
+            $seen[$k] = 1
             $b = if ($r.Status -match '^(cleaned|deleted|partly deleted)') { 0 } else { [int64]$r.Size }
             $out.Add("$k`t$b")
         }
@@ -666,7 +728,8 @@ function Get-ScheduleArgs {
     if ($Bound.ContainsKey('Exclude')) { $a += @('-Exclude', ($Exclude -join ',')) }
     if ($NoGitCheck) { $a += '-NoGitCheck' }
     if ($Deep) { $a += '-Deep' }
-    if ($Bound.ContainsKey('Config')) { $a += @('-Config', $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Config)) }
+    # Always the config this run read, as a full path.
+    $a += @('-Config', $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Config))
     $a += '-Apply'
     return $a
 }
@@ -687,8 +750,10 @@ function Install-Schedule {
         ForEach-Object { ConvertTo-CmdArg "$_" }) -join ' '
     $action = New-ScheduledTaskAction -Execute $exe -Argument $argText
     $trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday -At '10:00'
+    # BB_TASK_NAME is only set by the tests: their task is registered disabled, so it can
+    # never run even if the test is killed before it removes the task.
     $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-        -ExecutionTimeLimit (New-TimeSpan -Hours 2)
+        -ExecutionTimeLimit (New-TimeSpan -Hours 2) -Disable:([bool]$env:BB_TASK_NAME)
     try {
         Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings `
             -Description 'buildbroom: clean developer caches weekly' -Force -ErrorAction Stop | Out-Null
@@ -724,6 +789,13 @@ if (-not $Roots) {
     else { $RootsNote = 'Artifacts skipped: no -Roots given and none in the config file.' }
 }
 
+# Without git, tracked folders cannot be told apart: refuse instead of guessing.
+if (-not (Test-Cmd 'git')) {
+    if ($Mode -in 'all', 'artifacts' -and -not $RootsNote -and -not $NoGitCheck) {
+        Stop-BB 'git is not on PATH: it is needed to keep folders tracked by git. Add it to PATH (or pass -NoGitCheck). Nothing was cleaned.'
+    }
+}
+
 $free0 = Get-FreeBytes
 $modeText = if ($Apply) { 'APPLY' } else { 'DRY RUN (nothing deleted, add -Apply)' }
 Say "buildbroom $Version - $modeText" Cyan
@@ -735,7 +807,7 @@ if ($Mode -ne 'caches') {
     else {
         $scanRoots = @(Get-ScanRoots)
         if ($Mode -ne 'worktrees') { Invoke-Artifacts $scanRoots }
-        Invoke-Worktrees $scanRoots
+        if (Test-Cmd 'git') { Invoke-Worktrees $scanRoots } else { Say 'Worktrees skipped: git is not on PATH.' Yellow }
     }
 }
 

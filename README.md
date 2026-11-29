@@ -224,7 +224,9 @@ Windows). The next run lists what grew the most
 since then (10 MB or more, top 5), and `--json` adds `previousBytes` to every row and `lastRun`. Things a run
 cleaned count as 0, so you see how fast they come back.
 
-Command-line options override the config.
+Command-line options override the config, except `exclude`: excludes from the config always apply, also next to
+`-Exclude` / `--exclude`. A config file that cannot be read (invalid JSON, a value of the wrong type) stops the run
+instead of running without it, so a typo never drops your excludes.
 
 ## Running it regularly
 

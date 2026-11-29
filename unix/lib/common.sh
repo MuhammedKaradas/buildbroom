@@ -168,7 +168,8 @@ expand_tilde() {
 # top-level key of the config object:
 #   valid   exit 0 when FILE is one valid JSON object
 #   scalar  print the string, number or true/false of KEY (exit 1 when missing or not one)
-#   list    print each string or number in the array KEY, one per line
+#   list    print each string or number in the array KEY, one per line (exit 2 when one
+#           of them contains a line break)
 # LC_ALL=C: strings are handled as bytes, so UTF-8 passes through unchanged in every awk.
 json_config() {
     LC_ALL=C awk -v mode="$1" -v key="${3:-}" '
@@ -236,6 +237,7 @@ json_config() {
                 while (1) {
                     t = val()
                     if (t == "s" || t == "n") items = items V "\n"
+                    if (t == "s" && index(V, "\n")) nl = 1
                     ws(); c = substr(s, i, 1); i++
                     if (c == "]") { L = items; return "a" }
                     if (c != ",") fail()
@@ -258,7 +260,10 @@ json_config() {
                 k = str(); ws()
                 if (substr(s, i, 1) != ":") fail()
                 i++
+                if (top) nl = 0
                 t = val()
+                # A list element with a line break would read as two values: exit 2.
+                if (top && k == key && mode == "list" && t == "a" && nl) exit 2
                 if (top && k == key) {
                     found = 0
                     if (mode == "scalar" && (t == "s" || t == "n" || t == "b")) { out = V; found = 1 }
@@ -505,11 +510,31 @@ find_artifacts() {
     find -P "$root" -mindepth 1 -maxdepth "$MAX_DEPTH" "${args[@]}" 2>/dev/null
 }
 
-is_excluded() {
-    local pat
+# Candidate paths are physical (roots go through real_dir), so each pattern is matched as
+# written and also with ~ expanded and the folder before its first wildcard resolved
+# (a symlinked ~/code, /tmp -> /private/tmp). Compared with path_key (case on macOS).
+EXCL_KEYS=()
+prepare_excludes() {
+    local pat p lit d
+    EXCL_KEYS=()
     for pat in ${EXCLUDE[@]+"${EXCLUDE[@]}"}; do
+        EXCL_KEYS+=("$(path_key "$pat")")
+        p=$(expand_tilde "$pat")
+        lit=${p%%[*?[]*}
+        case $lit in
+            /*/*)
+                d=${lit%/*}
+                if [ -d "$d" ]; then p="$(real_dir "$d")${p#"$d"}"; fi ;;
+        esac
+        EXCL_KEYS+=("$(path_key "$p")")
+    done
+}
+is_excluded() {
+    local k pat
+    k=$(path_key "$1")
+    for pat in ${EXCL_KEYS[@]+"${EXCL_KEYS[@]}"}; do
         # shellcheck disable=SC2254  # the pattern is a glob on purpose
-        case $1 in $pat) return 0 ;; esac
+        case $k in $pat) return 0 ;; esac
     done
     return 1
 }
@@ -534,6 +559,9 @@ invoke_artifacts() {
         dim "Scanning $root ..."
         while IFS= read -r -d '' path <&3; do
             is_excluded "$path" && continue
+            case $path in
+                *"$TAB"*|*$'\n'*) warn "Skipped (tab or line break in the path): $path"; continue ;;
+            esac
             bytes=$(dir_bytes "$path")
             if written_within_days "$path" "$OLDER_THAN_DAYS"; then
                 artifact_row "$bytes" "kept (used < $OLDER_THAN_DAYS d ago)" "$path"; continue
@@ -593,7 +621,10 @@ classify_worktree() {
         add_row worktree 0 'report only: folder is gone (git worktree prune)' '' "$wt"; return
     fi
     [ -d "$wt" ] || return 0
+    # Merged: its commit is in the default branch, which has moved on since. A branch still
+    # at the default branch's tip may have been created a minute ago, so the age check decides.
     if [ -n "$def" ] && [ -n "$head" ] && [ "$branch" != "${def#origin/}" ] &&
+        [ "$head" != "$(git --git-dir="$gd" rev-parse -q --verify "$def^{commit}" 2>/dev/null)" ] &&
         git --git-dir="$gd" merge-base --is-ancestor "$head" "$def" 2>/dev/null; then
         reasons="merged into $def"
     fi
@@ -675,6 +706,7 @@ print_json() {
         # Escape by copying char by char: backslashes in a gsub replacement behave
         # differently in BSD awk, gawk and mawk.
         function js(v,    o, i, c) {
+            if (!ctl_ready) { for (i = 1; i < 32; i++) ctl[sprintf("%c", i)] = sprintf("\\u%04x", i); ctl_ready = 1 }
             o = ""
             for (i = 1; i <= length(v); i++) {
                 c = substr(v, i, 1)
@@ -682,6 +714,8 @@ print_json() {
                 else if (c == "\"") o = o "\\\""
                 else if (c == "\t") o = o "\\t"
                 else if (c == "\r") o = o "\\r"
+                else if (c == "\n") o = o "\\n"
+                else if (c in ctl) o = o ctl[c]
                 else o = o c
             }
             return "\"" o "\""
@@ -789,13 +823,25 @@ parse_args() {
     done
 }
 
+# One list from the config, one element per line. Dies when an element has a line break
+# (it would turn into two paths) or the value is not a list of strings.
+CFG_VALUES=''
+config_list() {
+    local rc
+    CFG_VALUES=$(os_config_list "$CONFIG" "$1"); rc=$?
+    [ "$rc" -le 1 ] || die "could not read \"$1\" in $CONFIG (a value with a line break?); nothing was cleaned"
+}
+
+# An unreadable config file stops the run: going on would lose its excludes while roots
+# baked into a scheduled job still apply.
 load_config() {
     local v
     [ -f "$CONFIG" ] || return 0
-    if ! os_config_valid "$CONFIG"; then warn "Could not read config $CONFIG"; return 0; fi
+    os_config_valid "$CONFIG" || die "could not read config $CONFIG (not valid JSON?); fix or remove it. Nothing was cleaned."
     if [ "$SET_ROOTS" = 0 ]; then
+        config_list roots
         while IFS= read -r v; do [ -n "$v" ] && ROOTS+=("$v"); done <<EOF
-$(os_config_list "$CONFIG" roots)
+$CFG_VALUES
 EOF
     fi
     if [ "$SET_OLDER" = 0 ] && v=$(os_config_scalar "$CONFIG" olderThanDays); then
@@ -804,13 +850,14 @@ EOF
     if [ "$SET_STALE" = 0 ] && v=$(os_config_scalar "$CONFIG" staleDays); then
         case $v in ''|*[!0-9]*) warn "Ignoring staleDays '$v' in $CONFIG" ;; *) STALE_DAYS=$v ;; esac
     fi
-    if [ "$SET_EXCLUDE" = 0 ]; then
-        while IFS= read -r v; do [ -n "$v" ] && EXCLUDE+=("$v"); done <<EOF
-$(os_config_list "$CONFIG" exclude)
+    # Excludes from the config always apply, also next to --exclude: more excludes is safer.
+    config_list exclude
+    while IFS= read -r v; do [ -n "$v" ] && EXCLUDE+=("$v"); done <<EOF
+$CFG_VALUES
 EOF
-    fi
+    config_list watch
     while IFS= read -r v; do [ -n "$v" ] && CFG_WATCH+=("$(expand_tilde "$v")"); done <<EOF
-$(os_config_list "$CONFIG" watch)
+$CFG_VALUES
 EOF
 }
 
@@ -833,6 +880,17 @@ annotate_history() {
         "$HISTORY_FILE" "$ROWS_FILE" > "$tmp" && mv -f "$tmp" "$ROWS_FILE"
 }
 
+# Kinds of rows this mode measures. A row of such a kind that is missing now (deleted by
+# hand, shrunk to nothing) is dropped from the history, not carried over.
+measured_kinds() {
+    case $MODE in
+        caches) echo 'cache watch' ;;
+        artifacts) echo 'artifact worktree' ;;
+        worktrees) echo 'worktree' ;;
+        *) if [ "${#ROOTS[@]}" -gt 0 ]; then echo 'cache watch artifact worktree'; else echo 'cache watch'; fi ;;
+    esac
+}
+
 # Write this run's sizes. Rows of a kind this run did not measure (an artifacts-only run
 # does not measure caches) are carried over from the previous file.
 save_history() {
@@ -842,9 +900,10 @@ save_history() {
     tmp="$HISTORY_FILE.tmp.$$"
     {
         printf '# buildbroom last run %s\n' "$(date +%s)"
-        awk -F "$TAB" -v OFS="$TAB" -v hist="$old" '
+        awk -F "$TAB" -v OFS="$TAB" -v hist="$old" -v measured="$(measured_kinds)" '
+            BEGIN { n = split(measured, m, " "); for (i = 1; i <= n; i++) kinds[m[i]] = 1 }
             FILENAME == hist { if (FNR > 1) old[$1] = $2; next }
-            { k = $1 "|" $4 "|" $5; kinds[$1] = 1; seen[k] = 1
+            { k = $1 "|" $4 "|" $5; seen[k] = 1
               print k, ($3 ~ /^(cleaned|deleted|partly deleted)/) ? 0 : $2 }
             END { for (k in old) { split(k, p, "|"); if (!(k in seen) && !(p[1] in kinds)) print k, old[k] } }' \
             "$old" "$ROWS_FILE"
@@ -890,11 +949,10 @@ schedule_args() {
     if [ "$SET_EXCLUDE" = 1 ]; then for p in "${EXCLUDE[@]}"; do SCHED_ARGS+=(--exclude "$p"); done; fi
     [ "$NO_GIT_CHECK" = 0 ] || SCHED_ARGS+=(--no-git-check)
     [ "$DEEP" = 0 ] || SCHED_ARGS+=(--deep)
-    if [ "$SET_CONFIG" = 1 ]; then
-        p=$(expand_tilde "$CONFIG")
-        case $p in /*) ;; *) p="$(pwd -P)/$p" ;; esac
-        SCHED_ARGS+=(--config "$p")
-    fi
+    # Always the config this run read: launchd and systemd do not pass XDG_CONFIG_HOME.
+    p=$(expand_tilde "$CONFIG")
+    case $p in /*) ;; *) p="$(pwd -P)/$p" ;; esac
+    SCHED_ARGS+=(--config "$p")
     SCHED_ARGS+=(--apply)
 }
 
@@ -914,6 +972,7 @@ bb_main() {
     if [ "$JSON" = 1 ]; then exec 4>&1 1>&2; fi
     [ "$(id -u)" -ne 0 ] || die "refusing to run as root; run it as the user whose caches you want to clean"
     load_config
+    prepare_excludes
     if [ -n "$SCHEDULE" ]; then schedule; exit $?; fi
 
     # No roots given or configured: an explicit --mode artifacts scans the current folder;

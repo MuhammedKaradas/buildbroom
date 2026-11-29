@@ -224,7 +224,9 @@ Her çalıştırma ölçtüğü boyutları `~/.config/buildbroom/last-run.tsv`'y
 beri en çok neyin büyüdüğünü listeler (10 MB ve üstü, ilk 5). `--json` her satıra `previousBytes`, ayrıca `lastRun`
 ekler. Bir çalıştırmanın temizledikleri 0 sayılır, böylece ne kadar hızlı geri geldiklerini görürsün.
 
-Komut satırı seçenekleri config'i ezer.
+Komut satırı seçenekleri config'i ezer, `exclude` hariç: config'teki exclude'lar `-Exclude` / `--exclude` verilse de
+her zaman uygulanır. Okunamayan bir config dosyası (geçersiz JSON, yanlış tipte bir değer) onsuz devam etmek yerine
+çalıştırmayı durdurur, böylece bir yazım hatası exclude'larını asla düşürmez.
 
 ## Düzenli çalıştırma
 

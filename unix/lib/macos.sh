@@ -36,6 +36,7 @@ os_config_scalar() { plutil -extract "$2" raw -o - "$1" 2>/dev/null; }
 os_config_list() {
     local i=0 v
     while v=$(plutil -extract "$2.$i" raw -o - "$1" 2>/dev/null); do
+        case $v in *$'\n'*) return 2 ;; esac
         printf '%s\n' "$v"
         i=$(( i + 1 ))
     done

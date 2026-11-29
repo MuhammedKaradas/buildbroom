@@ -10,7 +10,7 @@
 
 here=$(cd -P -- "$(dirname -- "$0")" && pwd -P) || exit 2
 script="$here/../unix/buildbroom.sh"
-bb_bash=${BB_BASH:-bash}
+bb_bash=$(command -v "${BB_BASH:-bash}") || exit 2
 # $TMPDIR lives under /private/var, which buildbroom refuses to scan, so use /tmp.
 F=${BB_FIXTURE_DIR:-$(mktemp -d /tmp/bb-fixture.XXXXXX)} || exit 2
 mkdir -p "$F" && F=$(cd -P -- "$F" && pwd -P) || exit 2
@@ -18,10 +18,24 @@ trap 'rm -rf "$F"' EXIT
 # buildbroom saves sizes for the next run under the config dir: keep them in the fixture.
 export XDG_CONFIG_HOME="$F/xdg"
 # HOME is a fixture folder for the whole test, so no run can reach your real caches.
-# Never run --apply in caches or all mode without also limiting PATH (see dbb below):
-# tools such as brew and docker clean their own data whatever HOME is.
+# Never run --apply in caches or all mode outside cbb (below): tools such as brew and
+# docker clean their own data whatever HOME is.
 export HOME="$F/home0"
 mkdir -p "$HOME/Library"
+# Stand-ins for every tool a cache cleanup calls. cbb runs buildbroom with an empty
+# environment and these first on PATH, so no real tool (docker, npm, go, brew ...) is ever
+# called and no variable such as GOCACHE or DOCKER_HOST leaks in.
+stubs="$F/stubs"; mkdir -p "$stubs"
+for t in docker npm yarn pnpm go dotnet brew pod pip pip3 xcodebuild; do
+    printf '#!/bin/sh\nexit 0\n' > "$stubs/$t"; chmod +x "$stubs/$t"
+done
+# cbb HOME EXTRA_PATH ARGS...: caches run in an empty environment.
+cbb() {
+    local h=$1 extra=$2; shift 2
+    env -i HOME="$h" PATH="${extra:+$extra:}$stubs:/usr/bin:/bin:/usr/sbin:/sbin" LC_ALL=C \
+        XDG_CONFIG_HOME="${CBB_XDG:-$XDG_CONFIG_HOME}" BB_TMP_DIR="$BB_TMP_DIR" BB_DOCKER_STATE="${BB_DOCKER_STATE:-}" \
+        "$bb_bash" "$script" --mode caches "$@"
+}
 # Caches follow XDG on Linux: with a fake HOME they must resolve inside it. /tmp cleanup
 # (Linux) looks at an empty fixture folder, never at the real /tmp.
 unset XDG_CACHE_HOME XDG_DATA_HOME
@@ -80,7 +94,7 @@ echo o > "$F/repo/obj/o.txt"
 echo committed > "$F/repo/dist/out.js"
 echo dll > "$F/repo/bin/Debug/net8/app.dll"
 echo 'no marker next to this build folder' > "$F/repo/build/script.sh"
-printf 'node_modules/\nbin/\nobj/\ntarget\n' > "$F/repo/.gitignore"
+printf 'node_modules/\nbin/\nobj/\ntarget\ndist/\n' > "$F/repo/.gitignore"
 echo '{}' > "$F/nogit/package.json"
 echo y > "$F/nogit/node_modules/x/i.js"
 ln -s "$F/shared/pkg" "$F/repo/node_modules/shared-pkg"   # pnpm / workspace style link
@@ -88,6 +102,7 @@ ln -s "$F/shared" "$F/repo/target"                         # artifact name, but 
 
 git -C "$F/repo" init -q
 git -C "$F/repo" add -A
+git -C "$F/repo" add -f dist                               # ignored, but its files are tracked
 git -C "$F/repo" -c user.name=test -c user.email=test@example.com commit -qm init
 
 for p in "$F/repo/node_modules" "$F/repo/obj" "$F/repo/dist" "$F/repo/bin" "$F/nogit/node_modules" "$F/shared"; do
@@ -173,7 +188,44 @@ check 'escaped quotes in a config root'    grep -qF "Scanning $F/cfg \"q\" root"
 check 'nested keys are not read as roots'  not_in '/nope' "$out"
 printf '{ "roots": ["D:\\code"], }\n' > "$F/bad.json"
 out=$(cd "$F/empty" && "$bb_bash" "$script" --mode artifacts --config "$F/bad.json" 2>&1)
-check 'invalid config is reported'         grep -qF "Could not read config $F/bad.json" <<<"$out"
+rc=0; out=$(cd "$F/empty" && "$bb_bash" "$script" --mode artifacts --config "$F/bad.json" 2>&1) || rc=$?
+check 'invalid config stops the run'       [ "$rc" != 0 ]
+check 'invalid config is reported'         grep -qF "could not read config $F/bad.json" <<<"$out"
+check 'nothing scanned with a bad config'  not_in 'Scanning' "$out"
+printf '{ "roots": ["%s/cfgroot", "/a\\n/"] }\n' "$F" > "$F/nl.json"
+rc=0; out=$(cd "$F/empty" && "$bb_bash" "$script" --mode artifacts --config "$F/nl.json" 2>&1) || rc=$?
+check 'a root with a line break is refused' [ "$rc" != 0 ]
+check 'and / is never scanned'             not_in 'Scanning / ' "$out"
+
+printf '\n== the JSON config reader (plain awk, used on Linux) on this awk\n'
+# shellcheck disable=SC2016  # code for the child shell
+jr() { "$bb_bash" -c '. "$1"; shift; json_config "$@"' _ "$here/../unix/lib/common.sh" "$@"; }
+# shellcheck disable=SC2329  # called through check()
+jr_bad() { ! jr valid "$1"; }
+printf '{"a": ["x\\u00e7\\ud83d\\ude00", "q\\"b\\\\"], "n": 7, "o": {"a": ["no"]}}' > "$F/r1.json"
+check 'valid JSON accepted'                jr valid "$F/r1.json"
+check '\u escapes and surrogates decoded'  [ "$(jr list "$F/r1.json" a)" = $'x\303\247\360\237\230\200\nq"b\\' ]
+check 'numbers read as scalars'            [ "$(jr scalar "$F/r1.json" n)" = 7 ]
+check 'nested keys ignored'                [ "$(jr list "$F/r1.json" o)" = '' ]
+for bad in '{"a":1,}' '{"a":"D:\code"}' '[1]' '{"a":1} x' '{"a":' '{"a":01}' '{"a":"\ud800"}' '{"a":[1 2]}'; do
+    printf '%s' "$bad" > "$F/rb.json"
+    check "invalid JSON refused: $bad"      jr_bad "$F/rb.json"
+done
+
+printf '\n== excludes match through ~ and symlinked roots, and config excludes always apply\n'
+mkdir -p "$F/xreal/keep/node_modules/k" "$F/xreal/drop/node_modules/d" "$HOME/xcode/keep/node_modules/k"
+for d in "$F/xreal/keep" "$F/xreal/drop" "$HOME/xcode/keep"; do echo '{}' > "$d/package.json"; done
+ln -s "$F/xreal" "$F/xlink"
+set_old "$F/xreal"; set_old "$HOME/xcode"
+printf '{ "exclude": ["*/drop/*"] }\n' > "$F/xcfg.json"
+"$bb_bash" "$script" --mode artifacts --roots "$F/xlink" --config "$F/xcfg.json" --exclude "$F/xlink/keep/*" \
+    --no-git-check --older-than-days 0 --apply >/dev/null 2>&1
+check 'exclude through a symlinked root'   there "$F/xreal/keep/node_modules/k"
+check 'config exclude kept next to --exclude' there "$F/xreal/drop/node_modules/d"
+# shellcheck disable=SC2088  # the literal ~ is what is tested
+"$bb_bash" "$script" --mode artifacts --roots "$HOME/xcode" --config "$F/none.json" --exclude '~/xcode/keep/*' \
+    --no-git-check --older-than-days 0 --apply >/dev/null 2>&1
+check 'exclude with ~'                     there "$HOME/xcode/keep/node_modules/k"
 
 printf '\n== Docker build cache is measured from docker system df (fake docker, isolated HOME and PATH)\n'
 # Only the fake docker and the base system tools are on PATH, and HOME is a fixture, so
@@ -192,10 +244,7 @@ case "$1 $2" in
 esac
 EOF
 chmod +x "$fake/docker"
-dbb() {
-    HOME="$F/dhome" PATH="$fake:/usr/bin:/bin:/usr/sbin:/sbin" BB_DOCKER_STATE="$state" \
-        "$bb_bash" "$script" --mode caches --config "$F/none.json" "$@" 2>&1
-}
+dbb() { BB_DOCKER_STATE="$state" cbb "$F/dhome" "$fake" --config "$F/none.json" "$@" 2>&1; }
 out=$(dbb)
 check 'dry run reports 1.5 GB build cache' grep -qE '1\.40 GB +would clean +Docker build cache' <<<"$out"
 check 'dry run does not prune'             gone "$state/pruned"
@@ -213,6 +262,8 @@ g() { local d=$1; shift; git -C "$d" -c user.name=test -c user.email=test@exampl
 git -C "$w" init -q -b main main
 echo a > "$w/main/a.txt"; g "$w/main" add -A; g "$w/main" commit -qm init
 git -C "$w/main" worktree add -q -b merged-feature "$w/merged"            # nothing new: merged into main
+echo m > "$w/main/m.txt"; g "$w/main" add -A; g "$w/main" commit -qm 'main moves on'
+git -C "$w/main" worktree add -q -b just-created "$w/fresh"               # at main's tip, made just now
 git -C "$w/main" worktree add -q -b old-feature "$w/old"
 echo b > "$w/old/b.txt"; g "$w/old" add -A
 GIT_COMMITTER_DATE='2020-01-01T00:00:00' g "$w/old" commit -qm old --date '2020-01-01T00:00:00'
@@ -225,6 +276,7 @@ check 'merged worktree reported'           grep -qE "merged into main +$w/merged
 check 'old worktree reported with its age' grep -qE "last commit [0-9]+ d ago; HAS UNCOMMITTED CHANGES +$w/old" <<<"$out"
 check 'gone worktree reported'             grep -qE "folder is gone \\(git worktree prune\\) +$w/gone" <<<"$out"
 check 'active worktree not reported'       not_in "$w/active" "$out"
+check 'new worktree at the tip not reported' not_in "$w/fresh" "$out"
 check 'main worktree not reported'         not_in "  $w/main" "$out"
 check 'removal hint shown'                 grep -qF 'git worktree remove <path>' <<<"$out"
 "$bb_bash" "$script" --mode artifacts --roots "$w" --config "$F/none.json" --apply --older-than-days 0 >/dev/null 2>&1
@@ -251,9 +303,9 @@ check 'nothing deleted by --json'          there "$odd/node_modules/x"
 if [ "$os" = Darwin ]; then
     printf '\n== --schedule writes a launch agent and runs nothing (fake HOME and launchctl)\n'
     sh_home="$F/shome"; sfake="$F/sfakebin"; calls="$F/launchctl.log"
-    mkdir -p "$sh_home" "$sfake" "$F/sched/A&B/proj/node_modules/m"
+    mkdir -p "$sh_home" "$sfake" "$F/sched/A&B<x>/proj/node_modules/m"
     printf '#!/bin/sh\necho "$*" >> %s\n' "'$calls'" > "$sfake/launchctl"; chmod +x "$sfake/launchctl"
-    echo '{}' > "$F/sched/A&B/proj/package.json"; set_old "$F/sched"
+    echo '{}' > "$F/sched/A&B<x>/proj/package.json"; set_old "$F/sched"
     agent="$sh_home/Library/LaunchAgents/local.buildbroom.plist"
     sbb() { HOME="$sh_home" PATH="$sfake:$PATH" "$bb_bash" "$script" --config "$F/none.json" "$@" 2>&1; }
     sched_args() {   # the scheduled command line, one argument per line
@@ -273,10 +325,10 @@ if [ "$os" = Darwin ]; then
     out=$(sbb --schedule --mode artifacts); rc=$?
     check 'artifacts schedule without roots refused' [ "$rc" != 0 ]
     check 'refusal explains why'               grep -q 'needs --roots' <<<"$out"
-    out=$(cd "$F/sched" && sbb --schedule --mode artifacts --roots 'A&B' --no-git-check --older-than-days 0)
-    check 'relative root stored as absolute, & escaped' grep -qxF "$F/sched/A&B" <<<"$(sched_args)"
+    out=$(cd "$F/sched" && sbb --schedule --mode artifacts --roots 'A&B<x>' --no-git-check --older-than-days 0)
+    check 'relative root stored as absolute, & < > escaped' grep -qxF "$F/sched/A&B<x>" <<<"$(sched_args)"
     check 'options kept'                       grep -qx -- '--no-git-check' <<<"$(sched_args)"
-    check 'schedule itself deleted nothing'    there "$F/sched/A&B/proj/node_modules/m"
+    check 'schedule itself deleted nothing'    there "$F/sched/A&B<x>/proj/node_modules/m"
     out=$(sbb --unschedule)
     check 'unschedule removes the agent'       gone "$agent"
     check 'launchctl bootout called'           grep -q '^bootout gui/.*/local.buildbroom$' "$calls"
@@ -285,9 +337,11 @@ if [ "$os" = Darwin ]; then
 else
     printf '\n== --schedule writes a systemd user timer and runs nothing (fake systemctl)\n'
     sfake="$F/sfakebin"; calls="$F/systemctl.log"; units="$XDG_CONFIG_HOME/systemd/user"
-    mkdir -p "$sfake" "$F/sched/A&B %x/proj/node_modules/m"
+    # shellcheck disable=SC2016  # a literal $ in the folder name
+    sroot='A&B %x "q" $v \b'
+    mkdir -p "$sfake" "$F/sched/$sroot/proj/node_modules/m"
     printf '#!/bin/sh\necho "$*" >> %s\n' "'$calls'" > "$sfake/systemctl"; chmod +x "$sfake/systemctl"
-    echo '{}' > "$F/sched/A&B %x/proj/package.json"; set_old "$F/sched"
+    echo '{}' > "$F/sched/$sroot/proj/package.json"; set_old "$F/sched"
     sbb() { PATH="$sfake:$PATH" "$bb_bash" "$script" --config "$F/none.json" "$@" 2>&1; }
     out=$(sbb --schedule); rc=$?
     check 'schedule exits 0'               [ "$rc" = 0 ]
@@ -298,10 +352,11 @@ else
     out=$(sbb --schedule --mode artifacts); rc=$?
     check 'artifacts schedule without roots refused' [ "$rc" != 0 ]
     check 'refusal explains why'           grep -q 'needs --roots' <<<"$out"
-    out=$(cd "$F/sched" && sbb --schedule --mode artifacts --roots 'A&B %x' --no-git-check --older-than-days 0)
-    check 'relative root stored as absolute, % escaped' grep -qF "\"$F/sched/A&B %%x\"" "$units/buildbroom.service"
+    out=$(cd "$F/sched" && sbb --schedule --mode artifacts --roots "$sroot" --no-git-check --older-than-days 0)
+    check 'root stored as absolute, % " $ \ escaped' grep -qF "\"$F/sched/A&B %%x \\\"q\\\" \$\$v \\\\b\"" "$units/buildbroom.service"
+    check 'PATH kept in Environment='      grep -qF "Environment=\"PATH=$sfake:" "$units/buildbroom.service"
     check 'options kept'                   grep -qF '"--no-git-check"' "$units/buildbroom.service"
-    check 'schedule itself deleted nothing' there "$F/sched/A&B %x/proj/node_modules/m"
+    check 'schedule itself deleted nothing' there "$F/sched/$sroot/proj/node_modules/m"
     out=$(sbb --unschedule)
     check 'unschedule removes the units'   gone "$units/buildbroom.timer"
     check 'timer disabled'                 grep -q '^--user disable --now buildbroom.timer' "$calls"
@@ -318,10 +373,7 @@ fi
 printf '\n== config watch paths are reported, and growth since the last run is shown\n'
 grow="$F/grow dir"; mkdir -p "$grow" "$F/whome"
 printf '{ "watch": ["%s"] }\n' "$grow" > "$F/watch.json"
-wbb() {
-    HOME="$F/whome" PATH="/usr/bin:/bin:/usr/sbin:/sbin" XDG_CONFIG_HOME="$F/wxdg" \
-        "$bb_bash" "$script" --mode caches --config "$F/watch.json" 2>&1
-}
+wbb() { CBB_XDG="$F/wxdg" cbb "$F/whome" '' --config "$F/watch.json" 2>&1; }
 dd if=/dev/zero of="$grow/a.bin" bs=1048576 count=5 2>/dev/null
 out=$(wbb)
 check 'watch path reported'                grep -qF "report only  $grow" <<<"$out"
@@ -330,8 +382,7 @@ check 'sizes saved for the next run'       grep -qF "watch||$grow" "$F/wxdg/buil
 dd if=/dev/zero of="$grow/b.bin" bs=1048576 count=20 2>/dev/null
 out=$(wbb)
 check 'growth shown on the next run'       grep -qE '\+20 MB +watch +'"$grow"'$' <<<"$out"
-HOME="$F/whome" PATH="/usr/bin:/bin:/usr/sbin:/sbin" XDG_CONFIG_HOME="$F/wxdg" \
-    "$bb_bash" "$script" --mode caches --config "$F/watch.json" --json >"$F/w.json" 2>/dev/null
+CBB_XDG="$F/wxdg" cbb "$F/whome" '' --config "$F/watch.json" --json >"$F/w.json" 2>/dev/null
 # 25 MB of files, plus the folder's own block on some file systems (4 KB on ext4).
 check 'JSON previousBytes is set'          grep -qE '"kind": "watch".*"previousBytes": 262[0-9]{5},' "$F/w.json"
 check 'JSON lastRun is set'                grep -qE '^20[0-9-]{8}T' <<<"$(jx "$F/w.json" lastRun)"
@@ -344,11 +395,17 @@ if [ "$os" = Linux ]; then
     mkdir -p "$t/old-dir/sub" "$t/fresh-dir" "$t/with-pipe" "$t/tmux-1000" "$F/tmp-target"
     echo x > "$t/old-dir/sub/f"; echo x > "$t/old-file"; echo x > "$t/fresh-dir/f"
     echo x > "$t/tmux-1000/default"; echo keep > "$F/tmp-target/f"
-    mkfifo "$t/with-pipe/fifo"
+    mkfifo "$t/with-pipe/fifo" "$t/old-fifo"
+    mkdir -p "$t/-rf old" "$t/line
+break"
+    echo x > "$t/-rf old/f"; echo x > "$t/line
+break/f"
     ln -s "$F/tmp-target" "$t/old-link"
-    for p in "$t/old-dir" "$t/old-file" "$t/with-pipe" "$t/tmux-1000" "$F/tmp-target"; do set_old "$p"; done
+    for p in "$t/old-dir" "$t/old-file" "$t/with-pipe" "$t/tmux-1000" "$F/tmp-target" "$t/-rf old" "$t/line
+break"; do set_old "$p"; done
+    touch -t 202001010000 "$t/old-fifo"
     touch -h -t 202001010000 "$t/old-link"                  # an old link: kept because it is a link
-    tbb() { HOME="$F/thome" PATH="/usr/bin:/bin" "$bb_bash" "$script" --mode caches --config "$F/none.json" "$@" 2>&1; }
+    tbb() { cbb "$F/thome" '' --config "$F/none.json" "$@" 2>&1; }
     mkdir -p "$F/thome"
     out=$(tbb)
     check 'dry run reports the old entries' grep -qE 'would clean +Your .* entries untouched for 7 days' <<<"$out"
@@ -361,6 +418,10 @@ if [ "$os" = Linux ]; then
     check 'tmux folder kept'               there "$t/tmux-1000/default"
     check 'symlink kept'                   there "$t/old-link"
     check 'symlink target kept'            there "$F/tmp-target/f"
+    check 'a pipe itself kept'             there "$t/old-fifo"
+    check 'name starting with a dash removed' gone "$t/-rf old"
+    check 'name with a line break removed' gone "$t/line
+break"
 fi
 
 printf '\n== unknown options are rejected\n'

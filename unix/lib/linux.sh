@@ -89,16 +89,29 @@ $(old_ide_caches)
 EOF
 }
 
+# True when a file system is mounted at $1 or anywhere below it (sshfs, rclone, a USB
+# stick, a bind mount): rm -rf would go into it and delete files on that file system.
+has_mount_under() {
+    [ -r /proc/self/mountinfo ] || return 1
+    # Field 5 is the mount point; spaces in it are written as \040.
+    awk -v p="$1" '{ m = $5; gsub(/\\040/, " ", m); if (m == p || index(m, p "/") == 1) { f = 1; exit } }
+        END { exit !f }' /proc/self/mountinfo
+}
+
 # Your own files and folders directly in /tmp with nothing written for TMP_DAYS. Never:
-# symlinks, entries holding a socket or a pipe (tmux, ssh-agent, editors, X), Kerberos
-# tickets, or buildbroom's own temp files. tmp_entries measure|remove
+# symlinks, entries holding a socket or a pipe (tmux, ssh-agent, editors, X), anything with
+# a file system mounted in it, Kerberos tickets, or buildbroom's own temp files.
+# tmp_entries measure|remove
 tmp_entries() {
-    local total=0 e d
+    local total=0 e d dev
     [ -d "$TMP_DIR" ] || { [ "$1" = remove ] || echo 0; return 0; }
     d=$(real_dir "$TMP_DIR")
+    dev=$(stat -c %d "$d" 2>/dev/null) || dev=
     while IFS= read -r -d '' e; do
         case ${e##*/} in tmux-*|ssh-*|.X*|.ICE-unix|krb5cc*|gpg-*|buildbroom.*) continue ;; esac
-        [ -z "$(find -P "$e" \( -type s -o -type p \) -print -quit 2>/dev/null)" ] || continue
+        [ -n "$dev" ] && [ "$(stat -c %d "$e" 2>/dev/null)" = "$dev" ] || continue
+        has_mount_under "$e" && continue
+        [ -z "$(find -P "$e" -xdev \( -type s -o -type p \) -print -quit 2>/dev/null)" ] || continue
         written_within_days "$e" "$TMP_DAYS" && continue
         if [ "$1" = remove ]; then remove_dir_safe "$e"
         else total=$(( total + $(dir_bytes "$e") )); fi
