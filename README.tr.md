@@ -55,7 +55,7 @@ araçları (`find`, `du`, `stat`, `awk`) yeterli. İkisinde de aynı script çal
 | Yarn önbelleği | `yarn cache clean` |
 | pnpm store | `pnpm store prune` (sadece hiçbir projenin kullanmadığı paketler) |
 | Go build önbelleği | `go clean -cache` |
-| Gradle `caches/` + `daemon/` logları | önce Gradle daemon'larını durdurur. Android Studio / IntelliJ açıkken atlanır |
+| Gradle `caches/` + `daemon/` logları | Android Studio / IntelliJ açıkken **veya bir Gradle daemon'ı çalışırken** atlanır (daemon asla öldürülmez, önce `gradlew --stop` çalıştır) |
 | NuGet http + plugin önbelleği | `dotnet nuget locals ... --clear`. Visual Studio / Rider açıkken atlanır |
 | Temp | sadece içinde `-TempDays` gündür (varsayılan 3) hiçbir şey yazılmamış üst seviye öğeler |
 | Crash dump'lar | `%LOCALAPPDATA%\CrashDumps` |
@@ -114,7 +114,7 @@ klasör erişim izni sormasına yol açar.
 | `.dart_tool` | `pubspec.yaml` |
 | `__pycache__`, `.pytest_cache`, `.mypy_cache` | Python dosyaları |
 
-### Eski git worktree'leri (sadece rapor, şimdilik macOS ve Linux)
+### Eski git worktree'leri (sadece rapor)
 
 `--mode artifacts`, `all` (kök verildiyse) veya `worktrees` ile buildbroom, köklerin altındaki terk edilmiş
 görünen bağlı git worktree'lerini de listeler:
@@ -144,8 +144,8 @@ Kullanımdaki worktree'ler listelenmez.
    Tarama ve boyut ölçümü de reparse point'leri atlar. macOS ve Linux'ta `rm -rf` bir symlink'i link olarak siler ve
    içine girmez. Tarama ve ölçüm de linkleri asla takip etmeyen `find -P` / `du -P` ile yapılır.
 6. **Araç ve sistem klasörleri asla taranmaz:** `AppData`, `Program Files`, `ProgramData`,
-   `Windows`, ayrıca `~\.vscode`, `~\.cursor`, `~\.nuget`, `~\.gradle`, `~\.cargo` gibi araç
-   klasörleri. Oralardaki bir `node_modules` kurulu bir programa aittir (global npm, VS Code
+   `Windows`, ayrıca `~\.vscode`, `~\.cursor`, `~\.nuget`, `~\.gradle`, `~\.cargo`, `~\.pub-cache` gibi araç
+   klasörleri ve `PATH`'teki Flutter SDK. Oralardaki bir `node_modules` kurulu bir programa aittir (global npm, VS Code
    eklentileri, nvm). Bir `node_modules`'un içindeki paketler de asla proje sanılmaz.
    macOS'ta: `/System`, `/Library`, `/Applications`, `/usr`, `/opt` (Homebrew), `~/Library` ve `~/.nvm`,
    `~/.cargo`, `~/.gradle` gibi araç klasörleri, ayrıca `PATH`'teki Flutter SDK. Yollar, APFS'teki gibi büyük/küçük harf ayırmadan karşılaştırılır.
@@ -162,25 +162,25 @@ Kullanımdaki worktree'ler listelenmez.
 
 | Windows | macOS / Linux | Varsayılan | Anlamı |
 |---|---|---|---|
-| `-Mode` | `--mode` | `all` | `all`, `caches` veya `artifacts`. macOS ve Linux'ta ayrıca `worktrees` (sadece rapor) |
+| `-Mode` | `--mode` | `all` | `all`, `caches`, `artifacts` veya `worktrees` (sadece rapor) |
 | `-Roots` | `--roots` | config, yoksa yok | kalıntı aranacak bir veya daha fazla klasör (virgülle ayrılmış ya da tekrarlanmış) |
 | `-OlderThanDays` | `--older-than-days` | `7` | bundan daha yakın zamanda kullanılmış kalıntıları koru |
 | `-TempDays` | | `3` | bundan yeni Temp öğelerini koru (macOS temp klasörünü kendisi temizler; Linux `/tmp` öğelerini 7 gün korur) |
 | `-MaxDepth` | `--max-depth` | `8` | her kökün altında ne kadar derine inileceği |
-| | `--stale-days` | `30` | son commit'i bundan eski worktree'leri raporla (config'te `staleDays`) |
+| `-StaleDays` | `--stale-days` | `30` | son commit'i bundan eski worktree'leri raporla (config'te `staleDays`) |
 | `-Exclude` | `--exclude` | | atlanacak yollar (joker karakterli), ör. `*\keep-me\*` / `*/keep-me/*` |
 | `-NoGitCheck` | `--no-git-check` | kapalı | git reposu olmayan klasörlerdeki kalıntıları da temizle |
 | `-Deep` | `--deep` | kapalı | yeniden indirmesi uzun süren büyük önbellekleri de sil (bkz. yukarısı) |
 | `-Apply` | `--apply` | kapalı | gerçekten sil |
-| | `--json` | kapalı | raporu JSON olarak bas (bkz. aşağısı) |
-| | `--schedule` / `--unschedule` | | haftalık çalıştırmayı kur veya kaldır (bkz. [Düzenli çalıştırma](#düzenli-çalıştırma)) |
+| `-Json` | `--json` | kapalı | raporu JSON olarak bas (bkz. aşağısı) |
+| `-Schedule` / `-Unschedule` | `--schedule` / `--unschedule` | | haftalık çalıştırmayı kur veya kaldır (bkz. [Düzenli çalıştırma](#düzenli-çalıştırma)) |
 | `-Config` | `--config` | aşağıya bak | okunacak config dosyası |
 
-## JSON çıktısı (macOS ve Linux)
+## JSON çıktısı
 
-`--json`, raporun tamamını stdout'a tek bir JSON nesnesi olarak basar. Script'ler, CI ya da zamanlanmış
-çalıştırmalar için. İlerleme satırları stderr'e gider, yani `unix/buildbroom.sh --json --roots ~/code > report.json`
-temiz bir dosya üretir. Atlanan ve korunanlar dahil her satır yer alır. `name` önbellekler ve sadece raporlanan
+`--json` (Windows'ta `-Json`), raporun tamamını stdout'a tek bir JSON nesnesi olarak basar. Script'ler, CI ya da
+zamanlanmış çalıştırmalar için. İlerleme satırları stderr'e gider, yani `unix/buildbroom.sh --json --roots ~/code > report.json`
+(ya da `.\buildbroom.cmd -Json -Roots D:\code > report.json`) temiz bir dosya üretir. `os`; `Windows`, `macOS` ya da `Linux` olur. Atlanan ve korunanlar dahil her satır yer alır. `name` önbellekler ve sadece raporlanan
 öğeler için, `path` klasörler için, `newestWrite` (içerideki en yeni yazma, UTC) kalıntılar için doludur.
 `freeBytesAfter` sadece `--apply` ile dolar.
 
@@ -212,7 +212,7 @@ macOS ve Linux'ta dosya `~/.config/buildbroom/config.json` (ya da `$XDG_CONFIG_H
 gibi yazılabilir. macOS dosyayı yerleşik `plutil` ile okur (macOS 12 veya üstü). Linux'ta script'in içindeki
 küçük bir JSON okuyucu kullanılır, `jq` ya da Python gerekmez.
 
-macOS ve Linux'ta config'e `"watch"` altında kendi "sadece raporla" klasörlerini de yazabilirsin. Önbellek listesinde
+Config'e `"watch"` altında kendi "sadece raporla" klasörlerini de yazabilirsin. Önbellek listesinde
 olmayan büyük şeyler için (bir VM paketi, IDE indeksleri, bir oyun kütüphanesi ...). Ölçülür ve gösterilir,
 asla silinmez:
 
@@ -220,7 +220,7 @@ asla silinmez:
 { "watch": ["~/Parallels", "~/Library/Application Support/JetBrains"] }
 ```
 
-Her çalıştırma ölçtüğü boyutları `~/.config/buildbroom/last-run.tsv`'ye kaydeder. Bir sonraki çalıştırma o zamandan
+Her çalıştırma ölçtüğü boyutları `~/.config/buildbroom/last-run.tsv`'ye (Windows'ta `%USERPROFILE%\.config\buildbroom`) kaydeder. Bir sonraki çalıştırma o zamandan
 beri en çok neyin büyüdüğünü listeler (10 MB ve üstü, ilk 5). `--json` her satıra `previousBytes`, ayrıca `lastRun`
 ekler. Bir çalıştırmanın temizledikleri 0 sayılır, böylece ne kadar hızlı geri geldiklerini görürsün.
 
@@ -228,9 +228,21 @@ Komut satırı seçenekleri config'i ezer.
 
 ## Düzenli çalıştırma
 
-Bir-iki haftada bir çalıştır, kuru çalıştırma raporunu oku, sonra `-Apply` ile tekrarla.
-Zamanlamak istersen Windows'ta Görev Zamanlayıcı'yı kullan. Önce `-Mode caches -Apply`'ı zamanla. Kalıntı
-temizliğini ise ancak birkaç kuru çalıştırma doğru klasörleri seçtiğini gösterdikten sonra aç.
+Bir-iki haftada bir çalıştır, kuru çalıştırma raporunu oku, sonra `-Apply` ile tekrarla. Ya da zamanla: önce sadece
+önbellekleri zamanla, kalıntı temizliğini ancak birkaç kuru çalıştırma doğru klasörleri seçtiğini gösterdikten sonra aç.
+
+Windows'ta `-Schedule`, senin kullanıcın için her pazartesi 10:00'da (kaçırılırsa ilk fırsatta) çalışan bir Görev
+Zamanlayıcı görevi kaydeder:
+
+```powershell
+.\buildbroom.cmd -Schedule                                  # sadece önbellekler, -Apply ile
+.\buildbroom.cmd -Schedule -Mode all -Roots D:\code         # kalıntılar da: açıkça seçmen gerekir
+.\buildbroom.cmd -Unschedule                                # kaldır
+```
+
+Aşağıdaki macOS ve Linux sürümü gibi çalışır: verdiğin seçenekler artı `-Apply`, kökler tam yol olarak saklanır,
+çıktı `%LOCALAPPDATA%\buildbroom\buildbroom.log`'a eklenir. Görev sen oturum açıkken çalışır (kısa süreliğine bir konsol
+penceresi görünebilir) ve script'in yolunu saklar: repoyu taşırsan `-Schedule`'ı yeniden çalıştır.
 
 macOS'ta `--schedule`, her pazartesi 10:00'da (ya da Mac'in bir sonraki uyanışında) çalışan bir launch agent kurar:
 

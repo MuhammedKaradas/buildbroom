@@ -13,11 +13,13 @@
 - Cache locations: `~/.npm`, `~/.cache/*`, `~/Library/Caches/*`, `~/.gradle`, `~/go/pkg/mod`
   (with `-Deep` only), Xcode `DerivedData`, iOS simulators (report only), Homebrew `brew cleanup`
 - Never follow symlinks (`find -P`, `rm -rf` on the link itself only)
+- On every platform: JSON output (#3), stale git worktree report (#5), watch list and growth since the
+  last run (#7), weekly scheduled runs (#9: Task Scheduler, launchd, systemd timer), Gradle daemons are
+  never killed (#11)
 
 ## v0.3: shared rule set
 - Move the cache and artifact rules into one `rules.json`, read by both scripts,
   so adding a new tool is a one-line change
-- `--json` output for scripting / CI (macOS done, #3; Windows still to do)
 
 ## v0.4: single cross-platform command
 Options, to be decided:
@@ -27,7 +29,4 @@ Options, to be decided:
 
 ## Ideas
 - Interactive mode: pick which items to delete from the report
-- Detect stale git worktrees (`git worktree list` + prunable) and suggest `git worktree remove`
-  (macOS done, #5; Windows still to do)
 - Docker: report reclaimable space per image/volume and compact the WSL vhdx (needs admin)
-- "Watch" report: show what grew since the last run (macOS done, #7; Windows still to do)

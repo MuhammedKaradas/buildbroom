@@ -54,7 +54,7 @@ it somewhere on your `PATH`: `ln -s "$PWD/unix/buildbroom.sh" ~/.local/bin/build
 | Yarn cache | `yarn cache clean` |
 | pnpm store | `pnpm store prune` (unreferenced packages only) |
 | Go build cache | `go clean -cache` |
-| Gradle `caches/` + `daemon/` logs | stops Gradle daemons first; skipped while Android Studio / IntelliJ is open |
+| Gradle `caches/` + `daemon/` logs | skipped while Android Studio / IntelliJ is open **or a Gradle daemon is running** (it is never killed; run `gradlew --stop` first) |
 | NuGet http + plugins cache | `dotnet nuget locals ... --clear`; skipped while Visual Studio / Rider is open |
 | Temp | only top-level entries with nothing inside written for `-TempDays` days (default 3) |
 | Crash dumps | `%LOCALAPPDATA%\CrashDumps` |
@@ -113,7 +113,7 @@ makes macOS ask for folder access.
 | `.dart_tool` | `pubspec.yaml` |
 | `__pycache__`, `.pytest_cache`, `.mypy_cache` | Python files |
 
-### Stale git worktrees (report only, macOS and Linux for now)
+### Stale git worktrees (report only)
 
 With `--mode artifacts`, `all` (when roots are set) or `worktrees`, buildbroom also lists linked git worktrees
 under your roots that look abandoned:
@@ -143,7 +143,8 @@ Active worktrees are not listed.
    size measuring skip reparse points too. On macOS and Linux, `rm -rf` removes a symlink as a link and never enters
    it, and scanning and measuring use `find -P` / `du -P`, which never follow links.
 6. **Tool and system folders are never scanned:** `AppData`, `Program Files`, `ProgramData`,
-   `Windows`, and tool homes like `~\.vscode`, `~\.cursor`, `~\.nuget`, `~\.gradle`, `~\.cargo`.
+   `Windows`, tool homes like `~\.vscode`, `~\.cursor`, `~\.nuget`, `~\.gradle`, `~\.cargo`, `~\.pub-cache`,
+   and the Flutter SDK found on your `PATH`.
    A `node_modules` in there belongs to an installed program (global npm, VS Code extensions, nvm).
    Packages inside a `node_modules` are never mistaken for projects either.
    On macOS: `/System`, `/Library`, `/Applications`, `/usr`, `/opt` (Homebrew), `~/Library` and tool homes
@@ -161,24 +162,25 @@ Active worktrees are not listed.
 
 | Windows | macOS / Linux | Default | Meaning |
 |---|---|---|---|
-| `-Mode` | `--mode` | `all` | `all`, `caches` or `artifacts`; macOS and Linux also have `worktrees` (report only) |
+| `-Mode` | `--mode` | `all` | `all`, `caches`, `artifacts` or `worktrees` (report only) |
 | `-Roots` | `--roots` | from config, else none | one or more folders to scan for artifacts (comma-separated or repeated) |
 | `-OlderThanDays` | `--older-than-days` | `7` | keep artifacts changed more recently than this |
 | `-TempDays` | | `3` | keep Temp entries newer than this (macOS cleans its temp folder itself; Linux keeps `/tmp` entries for 7 days) |
 | `-MaxDepth` | `--max-depth` | `8` | how deep to scan under each root |
-| | `--stale-days` | `30` | report worktrees whose last commit is older than this (`staleDays` in the config) |
+| `-StaleDays` | `--stale-days` | `30` | report worktrees whose last commit is older than this (`staleDays` in the config) |
 | `-Exclude` | `--exclude` | | wildcard paths to skip, e.g. `*\keep-me\*` / `*/keep-me/*` |
 | `-NoGitCheck` | `--no-git-check` | off | also clean artifacts in folders that are not git repos |
 | `-Deep` | `--deep` | off | also clear big caches that take long to download again (see above) |
 | `-Apply` | `--apply` | off | actually delete |
-| | `--json` | off | print the report as JSON (see below) |
-| | `--schedule` / `--unschedule` | | install or remove the weekly run (see [Running it regularly](#running-it-regularly)) |
+| `-Json` | `--json` | off | print the report as JSON (see below) |
+| `-Schedule` / `-Unschedule` | `--schedule` / `--unschedule` | | install or remove the weekly run (see [Running it regularly](#running-it-regularly)) |
 | `-Config` | `--config` | see below | config file to read |
 
-## JSON output (macOS and Linux)
+## JSON output
 
-`--json` prints the whole report as one JSON object on stdout, for scripts, CI or a scheduled run. Progress
-lines go to stderr, so `unix/buildbroom.sh --json --roots ~/code > report.json` gives a clean file. Every row is
+`--json` (`-Json` on Windows) prints the whole report as one JSON object on stdout, for scripts, CI or a scheduled
+run. Progress lines go to stderr, so `unix/buildbroom.sh --json --roots ~/code > report.json` (or
+`.\buildbroom.cmd -Json -Roots D:\code > report.json`) gives a clean file. `os` is `Windows`, `macOS` or `Linux`. Every row is
 included, also skipped and kept ones. `name` is set for caches and report-only items, `path` for folders,
 `newestWrite` (the newest write inside, UTC) for artifacts. `freeBytesAfter` is only set with `--apply`.
 
@@ -210,14 +212,15 @@ On macOS and Linux the file is `~/.config/buildbroom/config.json` (or under `$XD
 `"~/code"`. macOS reads it with the built-in `plutil` (macOS 12 or later). Linux uses a small JSON reader built into
 the script, so no `jq` or Python is needed.
 
-On macOS and Linux the config can also list your own report-only folders under `"watch"`, for anything big that is not on
+The config can also list your own report-only folders under `"watch"`, for anything big that is not on
 the cache list (a VM bundle, IDE indexes, a game library ...). They are measured and shown, never deleted:
 
 ```json
 { "watch": ["~/Parallels", "~/Library/Application Support/JetBrains"] }
 ```
 
-Each run saves the sizes it measured in `~/.config/buildbroom/last-run.tsv`. The next run lists what grew the most
+Each run saves the sizes it measured in `~/.config/buildbroom/last-run.tsv` (`%USERPROFILE%\.config\buildbroom` on
+Windows). The next run lists what grew the most
 since then (10 MB or more, top 5), and `--json` adds `previousBytes` to every row and `lastRun`. Things a run
 cleaned count as 0, so you see how fast they come back.
 
@@ -225,9 +228,21 @@ Command-line options override the config.
 
 ## Running it regularly
 
-Run it every week or two, read the dry-run report, then repeat with `-Apply`. If you prefer
-to schedule it, use Task Scheduler on Windows. Schedule `-Mode caches -Apply` first. Turn on artifact cleanup
-only after a few dry runs show it picks the right folders.
+Run it every week or two, read the dry-run report, then repeat with `-Apply`. Or schedule it: start with caches
+only, and turn on artifact cleanup only after a few dry runs show it picks the right folders.
+
+On Windows, `-Schedule` registers a Task Scheduler task for your user that runs every Monday at 10:00 (or as soon as
+possible after a missed run):
+
+```powershell
+.\buildbroom.cmd -Schedule                                  # caches only, with -Apply
+.\buildbroom.cmd -Schedule -Mode all -Roots D:\code         # also artifacts: opt in explicitly
+.\buildbroom.cmd -Unschedule                                # remove it
+```
+
+It works like the macOS and Linux version below: the options you pass plus `-Apply`, roots stored as full paths,
+output appended to `%LOCALAPPDATA%\buildbroom\buildbroom.log`. The task runs while you are logged on (a console
+window may flash briefly) and stores the script's path: run `-Schedule` again if you move the repo.
 
 On macOS, `--schedule` installs a launch agent that runs every Monday at 10:00 (or at the next wake-up):
 

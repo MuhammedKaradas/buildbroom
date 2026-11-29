@@ -17,6 +17,11 @@ mkdir -p "$F" && F=$(cd -P -- "$F" && pwd -P) || exit 2
 trap 'rm -rf "$F"' EXIT
 # buildbroom saves sizes for the next run under the config dir: keep them in the fixture.
 export XDG_CONFIG_HOME="$F/xdg"
+# HOME is a fixture folder for the whole test, so no run can reach your real caches.
+# Never run --apply in caches or all mode without also limiting PATH (see dbb below):
+# tools such as brew and docker clean their own data whatever HOME is.
+export HOME="$F/home0"
+mkdir -p "$HOME/Library"
 # Caches follow XDG on Linux: with a fake HOME they must resolve inside it. /tmp cleanup
 # (Linux) looks at an empty fixture folder, never at the real /tmp.
 unset XDG_CACHE_HOME XDG_DATA_HOME
@@ -222,7 +227,7 @@ check 'gone worktree reported'             grep -qE "folder is gone \\(git workt
 check 'active worktree not reported'       not_in "$w/active" "$out"
 check 'main worktree not reported'         not_in "  $w/main" "$out"
 check 'removal hint shown'                 grep -qF 'git worktree remove <path>' <<<"$out"
-"$bb_bash" "$script" --mode all --roots "$w" --config "$F/none.json" --apply --older-than-days 0 >/dev/null 2>&1
+"$bb_bash" "$script" --mode artifacts --roots "$w" --config "$F/none.json" --apply --older-than-days 0 >/dev/null 2>&1
 check 'apply does not remove a worktree'   there "$w/merged/a.txt"
 check 'apply keeps uncommitted work'       there "$w/old/wip.txt"
 check 'apply does not prune git metadata'  grep -q 'prunable' <<<"$(git -C "$w/main" worktree list --porcelain)"
